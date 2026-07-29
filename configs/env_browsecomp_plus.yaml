@@ -1,0 +1,14 @@
+# BrowseComp-Plus environment settings for Phase-1
+repo_root: .
+browsecomp_plus_root: third_party/BrowseComp-Plus
+index_path: indexes/bm25
+decrypted_jsonl: data/browsecomp_plus_decrypted.jsonl
+train_parquet: data/train_smoke.parquet
+val_parquet: data/val_smoke.parquet
+top_k: 5
+snippet_max_chars: 2000
+include_get_document: true
+max_turns: 6
+max_tool_calls: 12
+evaluator_mode: exact_match
+trajectory_dir: trajectories

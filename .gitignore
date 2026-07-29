@@ -35,3 +35,10 @@ logs/
 # HuggingFace / cache
 .cache/
 **/blobs/
+
+# BrowseComp-Plus bulky artifacts (code kept)
+third_party/BrowseComp-Plus/BrowseCompPlus_paper.pdf
+third_party/BrowseComp-Plus/uv.lock
+third_party/BrowseComp-Plus/data/
+third_party/BrowseComp-Plus/indexes/
+third_party/BrowseComp-Plus/.venv/
