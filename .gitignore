@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Data & indexes (large)
+data/
+indexes/
+*.parquet
+!configs/**
+
+# Artifacts
+checkpoints/
+trajectories/
+runs/
+wandb/
+outputs/
+logs/
+*.pt
+*.ckpt
+*.safetensors
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
+
+# HuggingFace / cache
+.cache/
+**/blobs/
