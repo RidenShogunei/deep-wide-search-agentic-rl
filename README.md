@@ -1,18 +1,20 @@
 # Deep-Wide Search Agentic RL
 
 Phase 1: BrowseComp-Plus + veRL single-agent GRPO smoke.  
-Phase 2: **Main Planner + Sub Executor** multi-agent wrapper + BC (no RL).
+Phase 2: Main Planner + Sub Executor multi-agent wrapper + BC (no RL).  
+Phase 3: **Alternating Main/Sub Agentic RL** (veRL GRPO).
 
 ```
 Task → Main (ANSWER|SPAWN) → Sub (search/browse/report) → Main synthesis → Answer
+         └─ AlternatingTrainer: freeze Main→GRPO Sub; freeze Sub→GRPO Main
 ```
 
 ## What this repo does
 
-- Uses **veRL** for Phase-1 GRPO smoke (`train.py`).
-- Keeps **BrowseComp-Plus** env frozen; Phase-2 only adds a Multi-Agent Wrapper.
-- Dual LoRA on one Qwen base: `theta_main` / `theta_sub`, saved independently under `checkpoints/bc_main` and `checkpoints/bc_sub`.
-- BC teacher builds Main/Sub SFT data from BrowseComp-Plus gold evidence; checkpoints loadable via `DualLoRAModel.load_adapter` (veRL-worker ready).
+- Uses **veRL** `core_algos` for GRPO (advantage + policy loss); no custom GRPO math.
+- Keeps **BrowseComp-Plus** env frozen; multi-agent + RL sit in wrapper / `rl/`.
+- Dual LoRA: `theta_main` / `theta_sub` with independent optimizers and checkpoints.
+- Reward: `R = answer_score − λ · cost` with `cost = (n_search + n_get_document) / cost_norm`.
 
 ## Quick start
 
@@ -34,7 +36,23 @@ CUDA_VISIBLE_DEVICES=1 python bc/train_bc.py --config configs/bc_sub.yaml
 
 # Phase-2 acceptance episode
 CUDA_VISIBLE_DEVICES=1 python scripts/run_multi_agent_episode.py
+
+# Phase-3 alternating Main/Sub GRPO
+CUDA_VISIBLE_DEVICES=1 python scripts/train_rl.py --config configs/exp_alternating.yaml
+# Also: configs/exp_single.yaml | exp_shared.yaml | exp_independent.yaml
 ```
+
+## Phase-3 acceptance
+
+`python scripts/train_rl.py --config configs/exp_alternating.yaml` must:
+
+1. Load BrowseComp-Plus + BM25 tools  
+2. Run Main/Sub rollouts via wrapper  
+3. One alternating epoch (Sub GRPO then Main GRPO via veRL)  
+4. Save `checkpoints/rl_main/` and `checkpoints/rl_sub/`  
+5. Write `outputs/eval_alternating_*.json` (accuracy, search/token cost, spawn, depth, width)
+
+Prints `ALTERNATING_RL_OK` on success.
 
 ## Phase-2 acceptance
 
@@ -42,21 +60,27 @@ CUDA_VISIBLE_DEVICES=1 python scripts/run_multi_agent_episode.py
 
 Main SPAWN → Sub `search` → Sub report → Main ANSWER
 
-Trajectory fields: `episode_id`, `role`, `agent_id`, `round_id`, `observation`, `action`, `tool_calls`, `report`, `reward`.
+Trajectory fields: `episode_id`, `role`, `agent_id`, `round_id`, `observation`, `action`, `tool_calls`, `report`, `reward` (+ Phase-3: `policy_version`, token ids, `advantages`).
 
 ## Layout
 
 ```
 train.py                          # Phase-1 GRPO smoke
-multi_agent/                       # Main/Sub wrapper + dual LoRA
+scripts/train_rl.py               # Phase-3 unified RL entry
+rl/                               # workers, AlternatingTrainer, reward, evaluate, grpo_verl
+multi_agent/                      # Main/Sub wrapper + dual LoRA
 bc/                               # teacher + SFT
-scripts/run_multi_agent_episode.py
+configs/exp_{single,shared,independent,alternating}.yaml
 envs/browsecomp_plus/             # frozen BrowseComp-Plus adapter
-configs/
-checkpoints/bc_main|bc_sub/
-trajectories/multi_agent/
+checkpoints/rl_main|rl_sub/
+outputs/eval_*.json
 third_party/BrowseComp-Plus/
 ```
+
+## Citation
+
+BrowseComp-Plus: https://arxiv.org/abs/2508.06600  
+veRL: https://github.com/volcengine/verl
 
 ## Citation
 

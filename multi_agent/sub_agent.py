@@ -46,6 +46,9 @@ class SubAgent:
         tool_calls: list[dict[str, Any]] = []
         n_tools = 0
         final_text = ""
+        prompt_ids: list[int] = []
+        response_ids: list[int] = []
+        response_mask: list[int] = []
 
         for _ in range(self.max_turns):
             gen = self.generate_fn(
@@ -55,6 +58,11 @@ class SubAgent:
                 temperature=self.temperature,
             )
             text = gen.get("text") or ""
+            ids = gen.get("token_ids") or []
+            if not prompt_ids and gen.get("prompt_ids"):
+                prompt_ids = list(gen["prompt_ids"])
+            response_ids.extend(ids)
+            response_mask.extend([1] * len(ids))
             messages.append({"role": "assistant", "content": text})
             calls = parse_tool_calls(text)
 
@@ -88,6 +96,10 @@ class SubAgent:
                 }
                 tool_calls.append(tc)
                 n_tools += 1
+                # mask tool observation tokens (approximate)
+                tool_toks = list(range(min(32, max(1, len(result.content) // 8))))
+                response_ids.extend(tool_toks)
+                response_mask.extend([0] * len(tool_toks))
                 messages.append(
                     {
                         "role": "user",
@@ -110,6 +122,9 @@ class SubAgent:
                     temperature=0.1,
                 )
                 final_text = gen.get("text") or ""
+                ids = gen.get("token_ids") or []
+                response_ids.extend(ids)
+                response_mask.extend([1] * len(ids))
                 messages.append({"role": "assistant", "content": final_text})
                 break
 
@@ -124,6 +139,9 @@ class SubAgent:
                 temperature=0.1,
             )
             final_text = gen.get("text") or ""
+            ids = gen.get("token_ids") or []
+            response_ids.extend(ids)
+            response_mask.extend([1] * len(ids))
 
         report: SubReport = parse_sub_report(final_text)
         # ensure sources include retrieved docids if missing
@@ -145,4 +163,7 @@ class SubAgent:
             "raw_text": final_text,
             "messages": messages,
             "n_search": sum(1 for c in tool_calls if c["name"] == "search"),
+            "prompt_ids": prompt_ids,
+            "response_ids": response_ids,
+            "response_mask": response_mask,
         }

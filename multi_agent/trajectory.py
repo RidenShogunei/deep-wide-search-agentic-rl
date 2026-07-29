@@ -20,6 +20,11 @@ class StepRecord:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     report: dict[str, Any] | None = None
     reward: float | None = None
+    policy_version: int | None = None
+    advantages: list[float] | float | None = None
+    prompt_ids: list[int] = field(default_factory=list)
+    response_ids: list[int] = field(default_factory=list)
+    response_mask: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -49,6 +54,11 @@ class MultiAgentTrajectoryLogger:
         tool_calls: list[dict[str, Any]] | None = None,
         report: dict[str, Any] | None = None,
         reward: float | None = None,
+        policy_version: int | None = None,
+        advantages: list[float] | float | None = None,
+        prompt_ids: list[int] | None = None,
+        response_ids: list[int] | None = None,
+        response_mask: list[int] | None = None,
     ) -> StepRecord:
         rec = StepRecord(
             episode_id=self.episode_id,
@@ -60,6 +70,11 @@ class MultiAgentTrajectoryLogger:
             tool_calls=tool_calls or [],
             report=report,
             reward=reward,
+            policy_version=policy_version,
+            advantages=advantages,
+            prompt_ids=prompt_ids or [],
+            response_ids=response_ids or [],
+            response_mask=response_mask or [],
         )
         self.steps.append(rec)
         with self.jsonl_path.open("a", encoding="utf-8") as f:

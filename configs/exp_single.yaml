@@ -1,0 +1,30 @@
+# Phase-3 Exp 1: Single-agent GRPO (Phase-1 style)
+exp: single
+model_path: /home/jinxu/.cache/huggingface/hub/models--Qwen--Qwen2.5-1.5B-Instruct/snapshots/989aa7980e4cf806f80c7fef2b1adb7bc71aa306
+model_name_or_path: Qwen/Qwen2.5-1.5B-Instruct
+lora_rank: 8
+lora_alpha: 16
+bf16: true
+device: cuda:0
+learning_rate: 1.0e-5
+
+main_ckpt_dir: checkpoints/rl_single
+shared_ckpt_dir: checkpoints/rl_single
+
+index_path: indexes/bm25
+browsecomp_plus_root: third_party/BrowseComp-Plus
+decrypted_jsonl: data/browsecomp_plus_decrypted.jsonl
+top_k: 5
+evaluator_mode: exact_match
+max_turns: 3
+max_new_tokens: 128
+
+trajectory_dir: trajectories/rl_single
+outputs_dir: outputs
+
+epochs: 1
+tasks_per_step: 2
+group_size: 2
+eval_n: 4
+lambda_cost: 0.05
+cost_norm: 10.0
