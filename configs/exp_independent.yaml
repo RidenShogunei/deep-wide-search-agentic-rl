@@ -1,15 +1,15 @@
 # Phase-3 Exp 3: Independent Dual LoRA (no freeze during rollout)
 exp: independent
-model_path: /home/jinxu/.cache/huggingface/hub/models--Qwen--Qwen2.5-1.5B-Instruct/snapshots/989aa7980e4cf806f80c7fef2b1adb7bc71aa306
-model_name_or_path: Qwen/Qwen2.5-1.5B-Instruct
+model_path: ""
+model_name_or_path: Qwen/Qwen3.5-9B
 lora_rank: 8
 lora_alpha: 16
 bf16: true
 device: cuda:0
 learning_rate: 1.0e-5
 
-main_adapter: checkpoints/bc_main
-sub_adapter: checkpoints/bc_sub
+main_adapter: null
+sub_adapter: null
 main_ckpt_dir: checkpoints/rl_main
 sub_ckpt_dir: checkpoints/rl_sub
 

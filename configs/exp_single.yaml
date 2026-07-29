@@ -1,7 +1,7 @@
 # Phase-3 Exp 1: Single-agent GRPO (Phase-1 style)
 exp: single
-model_path: /home/jinxu/.cache/huggingface/hub/models--Qwen--Qwen2.5-1.5B-Instruct/snapshots/989aa7980e4cf806f80c7fef2b1adb7bc71aa306
-model_name_or_path: Qwen/Qwen2.5-1.5B-Instruct
+model_path: ""
+model_name_or_path: Qwen/Qwen3.5-9B
 lora_rank: 8
 lora_alpha: 16
 bf16: true

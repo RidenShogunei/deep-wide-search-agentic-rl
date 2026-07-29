@@ -24,7 +24,7 @@ def _resolve_model(cfg) -> str:
     p = cfg.get("model_path")
     if p and Path(p).exists():
         return str(p)
-    return str(cfg.get("model_name_or_path", "Qwen/Qwen2.5-1.5B-Instruct"))
+    return str(cfg.get("model_name_or_path", "Qwen/Qwen3.5-9B"))
 
 
 def main():

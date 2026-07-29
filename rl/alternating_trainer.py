@@ -24,9 +24,9 @@ class AlternatingTrainer:
         self.mode = str(cfg.get("exp", cfg.get("mode", "alternating"))).lower()
         self.root = Path(cfg.get("root", ".")).resolve()
 
-        model_path = str(cfg.model_path)
-        if not Path(model_path).exists():
-            model_path = str(cfg.get("model_name_or_path", model_path))
+        model_path = str(cfg.get("model_path") or "")
+        if not model_path or not Path(model_path).exists():
+            model_path = str(cfg.get("model_name_or_path", "Qwen/Qwen3.5-9B"))
 
         self.main_group, self.sub_group, self.handle = build_worker_groups(
             mode=self.mode if self.mode != "single" else "shared",
@@ -117,12 +117,8 @@ class AlternatingTrainer:
         from rl.reward import compute_episode_reward
 
         worker = self.main_group.worker
-        tokenizer = worker.tokenizer
-        model = worker._peft()
-        device = worker.device
         max_new = int(self.cfg.get("max_new_tokens", 128))
 
-        @torch_no_grad_generate
         def generate_fn(messages, tools_schema):
             sys_parts = []
             if tools_schema:
@@ -147,7 +143,9 @@ class AlternatingTrainer:
                 else:
                     chat.append(
                         {
-                            "role": role if role in {"system", "user", "assistant"} else "user",
+                            "role": role
+                            if role in {"system", "user", "assistant"}
+                            else "user",
                             "content": m.get("content", ""),
                         }
                     )
@@ -373,8 +371,3 @@ class AlternatingTrainer:
         out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
         print(f"[train] summary → {out}")
         return summary
-
-
-def torch_no_grad_generate(fn):
-    """Marker / passthrough — generate already uses no_grad inside worker."""
-    return fn

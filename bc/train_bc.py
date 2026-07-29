@@ -64,7 +64,7 @@ def main():
     out_dir = ROOT / cfg["output_dir"]
     model_path = cfg.get("model_path")
     if not model_path or not Path(model_path).exists():
-        model_path = cfg.get("model_name_or_path", "Qwen/Qwen2.5-1.5B-Instruct")
+        model_path = cfg.get("model_name_or_path", "Qwen/Qwen3.5-9B")
 
     device = torch.device(cfg.get("device", "cuda") if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if cfg.get("bf16", True) and device.type == "cuda" else torch.float32

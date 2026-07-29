@@ -1,88 +1,122 @@
 # Deep-Wide Search Agentic RL
 
-Phase 1: BrowseComp-Plus + veRL single-agent GRPO smoke.  
-Phase 2: Main Planner + Sub Executor multi-agent wrapper + BC (no RL).  
-Phase 3: **Alternating Main/Sub Agentic RL** (veRL GRPO).
+BrowseComp-Plus multi-agent search with **Main Planner + Sub Executor**, LoRA SFT (BC),
+and **alternating GRPO** via veRL `core_algos` (no custom GRPO math).
 
 ```
-Task → Main (ANSWER|SPAWN) → Sub (search/browse/report) → Main synthesis → Answer
-         └─ AlternatingTrainer: freeze Main→GRPO Sub; freeze Sub→GRPO Main
+Task → Main (ANSWER | SPAWN) → Sub (search / browse / report) → Main answer
+              └─ AlternatingTrainer: freeze Main → GRPO Sub; freeze Sub → GRPO Main
 ```
 
-## What this repo does
+Default model: **Qwen/Qwen3.5-9B** + LoRA.
 
-- Uses **veRL** `core_algos` for GRPO (advantage + policy loss); no custom GRPO math.
-- Keeps **BrowseComp-Plus** env frozen; multi-agent + RL sit in wrapper / `rl/`.
-- Dual LoRA: `theta_main` / `theta_sub` with independent optimizers and checkpoints.
-- Reward: `R = answer_score − λ · cost` with `cost = (n_search + n_get_document) / cost_norm`.
+---
 
-## Quick start
+## Setup
 
 ```bash
+# Load conda (needed in fresh terminals)
+source ~/miniconda3/etc/profile.d/conda.sh
 conda activate Multi_ScienceWorld
+
+cd ~/deep-wide-search-agentic-rl
 export HF_ENDPOINT=https://hf-mirror.com
-export JAVA_HOME=...   # required by Pyserini/Lucene
+export JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java))))   # Pyserini/Lucene
+export CUDA_VISIBLE_DEVICES=1
 
 pip install -r requirements.txt
-bash scripts/setup_data.sh
-
-# Phase-1 single-agent GRPO smoke
-CUDA_VISIBLE_DEVICES=0 python train.py
-
-# Phase-2 BC
-python bc/build_dataset.py --n 32
-CUDA_VISIBLE_DEVICES=1 python bc/train_bc.py --config configs/bc_main.yaml
-CUDA_VISIBLE_DEVICES=1 python bc/train_bc.py --config configs/bc_sub.yaml
-
-# Phase-2 acceptance episode
-CUDA_VISIBLE_DEVICES=1 python scripts/run_multi_agent_episode.py
-
-# Phase-3 alternating Main/Sub GRPO
-CUDA_VISIBLE_DEVICES=1 python scripts/train_rl.py --config configs/exp_alternating.yaml
-# Also: configs/exp_single.yaml | exp_shared.yaml | exp_independent.yaml
+bash scripts/setup_data.sh   # BrowseComp-Plus decrypt + BM25 index (skip if already done)
 ```
 
-## Phase-3 acceptance
+Optional env-only check (no LLM):
 
-`python scripts/train_rl.py --config configs/exp_alternating.yaml` must:
+```bash
+python scripts/smoke_rollout.py
+```
 
-1. Load BrowseComp-Plus + BM25 tools  
-2. Run Main/Sub rollouts via wrapper  
-3. One alternating epoch (Sub GRPO then Main GRPO via veRL)  
-4. Save `checkpoints/rl_main/` and `checkpoints/rl_sub/`  
-5. Write `outputs/eval_alternating_*.json` (accuracy, search/token cost, spawn, depth, width)
+---
 
-Prints `ALTERNATING_RL_OK` on success.
+## Pipeline
 
-## Phase-2 acceptance
+### 1) Single-agent GRPO (optional smoke)
 
-`python scripts/run_multi_agent_episode.py` must show:
+```bash
+python train.py
+# → checkpoints/smoke_grpo/ , prints TRAIN_OK
+```
 
-Main SPAWN → Sub `search` → Sub report → Main ANSWER
+### 2) Behavioral cloning (SFT)
 
-Trajectory fields: `episode_id`, `role`, `agent_id`, `round_id`, `observation`, `action`, `tool_calls`, `report`, `reward` (+ Phase-3: `policy_version`, token ids, `advantages`).
+```bash
+python bc/build_dataset.py --n 32
+python bc/train_bc.py --config configs/bc_main.yaml
+python bc/train_bc.py --config configs/bc_sub.yaml
+# → checkpoints/bc_main/ , checkpoints/bc_sub/
+```
+
+Multi-agent episode check:
+
+```bash
+python scripts/run_multi_agent_episode.py
+# → MULTI_AGENT_OK  (SPAWN → Sub search → report → ANSWER)
+```
+
+### 3) Alternating Main/Sub RL
+
+```bash
+python scripts/train_rl.py --config configs/exp_alternating.yaml
+# → checkpoints/rl_main/ , checkpoints/rl_sub/
+# → outputs/eval_alternating_*.json
+# → ALTERNATING_RL_OK
+```
+
+Other Phase-3 modes:
+
+| Config | Behavior |
+|--------|----------|
+| `configs/exp_single.yaml` | Single agent (Phase-1 style) |
+| `configs/exp_shared.yaml` | One LoRA shared by Main+Sub |
+| `configs/exp_independent.yaml` | Dual LoRA, sequential update, no freeze |
+| `configs/exp_alternating.yaml` | Dual LoRA + freeze schedule (paper) |
+
+After BC on 9B, set in the RL yaml:
+
+```yaml
+main_adapter: checkpoints/bc_main
+sub_adapter: checkpoints/bc_sub
+```
+
+---
+
+## Reward & metrics
+
+- Episode reward: `R = answer_score − λ · cost`,  
+  `cost = (n_search + n_get_document) / cost_norm`
+- Eval JSON: answer accuracy, search/token cost, spawn count, search depth/width
+
+---
 
 ## Layout
 
 ```
-train.py                          # Phase-1 GRPO smoke
-scripts/train_rl.py               # Phase-3 unified RL entry
-rl/                               # workers, AlternatingTrainer, reward, evaluate, grpo_verl
-multi_agent/                      # Main/Sub wrapper + dual LoRA
-bc/                               # teacher + SFT
-configs/exp_{single,shared,independent,alternating}.yaml
-envs/browsecomp_plus/             # frozen BrowseComp-Plus adapter
-checkpoints/rl_main|rl_sub/
-outputs/eval_*.json
+train.py                 # Phase-1 single-agent GRPO
+scripts/train_rl.py      # Phase-3 RL entry
+scripts/setup_data.sh
+scripts/smoke_rollout.py # env/tools check
+scripts/run_multi_agent_episode.py
+bc/                      # teacher + LoRA SFT
+multi_agent/             # Main/Sub wrapper, DualLoRA, trajectories
+rl/                      # workers, AlternatingTrainer, veRL GRPO, eval
+envs/browsecomp_plus/    # frozen BrowseComp-Plus adapter (do not rewrite core)
+configs/                 # bc_*, exp_*, train_grpo_*, multi_agent
 third_party/BrowseComp-Plus/
 ```
 
+Artifacts (`data/`, `indexes/`, `checkpoints/`, `trajectories/`, `outputs/`) are gitignored.
+
+---
+
 ## Citation
 
-BrowseComp-Plus: https://arxiv.org/abs/2508.06600  
-veRL: https://github.com/volcengine/verl
-
-## Citation
-
-BrowseComp-Plus: https://arxiv.org/abs/2508.06600  
-veRL: https://github.com/volcengine/verl
+- BrowseComp-Plus: https://arxiv.org/abs/2508.06600  
+- veRL: https://github.com/volcengine/verl
