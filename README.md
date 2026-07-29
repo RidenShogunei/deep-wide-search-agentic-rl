@@ -1,58 +1,61 @@
 # Deep-Wide Search Agentic RL
 
-Phase 1: **BrowseComp-Plus + veRL** single-agent RL baseline.
+Phase 1: BrowseComp-Plus + veRL single-agent GRPO smoke.  
+Phase 2: **Main Planner + Sub Executor** multi-agent wrapper + BC (no RL).
 
 ```
-Question → Search → Browse (get_document) → Answer → Reward → GRPO update
+Task → Main (ANSWER|SPAWN) → Sub (search/browse/report) → Main synthesis → Answer
 ```
 
 ## What this repo does
 
-- Uses **veRL** `core_algos` for GRPO advantage + policy loss / optimizer step / checkpoint (no custom PPO/GRPO math).
-- Integrates real **[BrowseComp-Plus](https://github.com/texttron/BrowseComp-Plus)** (fixed ~100K Lucene BM25 corpus): `search`, `get_document`, evaluator.
-- Trains a **single agent** with **Qwen + LoRA**.
-- Saves trajectories with `episode_id`, `question`, `actions`, `tool_calls`, `response`, `reward`, `cost`.
+- Uses **veRL** for Phase-1 GRPO smoke (`train.py`).
+- Keeps **BrowseComp-Plus** env frozen; Phase-2 only adds a Multi-Agent Wrapper.
+- Dual LoRA on one Qwen base: `theta_main` / `theta_sub`, saved independently under `checkpoints/bc_main` and `checkpoints/bc_sub`.
+- BC teacher builds Main/Sub SFT data from BrowseComp-Plus gold evidence; checkpoints loadable via `DualLoRAModel.load_adapter` (veRL-worker ready).
 
 ## Quick start
 
 ```bash
-conda activate Multi_ScienceWorld   # or your env with torch/peft/verl/pyserini
-export HF_ENDPOINT=https://hf-mirror.com   # if HuggingFace is slow
-export JAVA_HOME=...                       # required by Pyserini/Lucene
+conda activate Multi_ScienceWorld
+export HF_ENDPOINT=https://hf-mirror.com
+export JAVA_HOME=...   # required by Pyserini/Lucene
 
-# 1) deps
 pip install -r requirements.txt
-
-# 2) data + BM25 index (needs third_party/BrowseComp-Plus present)
 bash scripts/setup_data.sh
 
-# 3) env-only smoke (no RL)
-python scripts/smoke_rollout.py
-
-# 4) Phase-1 acceptance
+# Phase-1 single-agent GRPO smoke
 CUDA_VISIBLE_DEVICES=0 python train.py
+
+# Phase-2 BC
+python bc/build_dataset.py --n 32
+CUDA_VISIBLE_DEVICES=1 python bc/train_bc.py --config configs/bc_main.yaml
+CUDA_VISIBLE_DEVICES=1 python bc/train_bc.py --config configs/bc_sub.yaml
+
+# Phase-2 acceptance episode
+CUDA_VISIBLE_DEVICES=1 python scripts/run_multi_agent_episode.py
 ```
 
-## Acceptance (`python train.py`)
+## Phase-2 acceptance
 
-- loads BrowseComp-Plus tasks
-- rollouts agent with real BM25 `search` (+ optional `get_document`)
-- evaluator returns reward
-- veRL completes one GRPO update
-- writes `checkpoints/smoke_grpo/` and `trajectories/`
+`python scripts/run_multi_agent_episode.py` must show:
+
+Main SPAWN → Sub `search` → Sub report → Main ANSWER
+
+Trajectory fields: `episode_id`, `role`, `agent_id`, `round_id`, `observation`, `action`, `tool_calls`, `report`, `reward`.
 
 ## Layout
 
 ```
-train.py
+train.py                          # Phase-1 GRPO smoke
+multi_agent/                       # Main/Sub wrapper + dual LoRA
+bc/                               # teacher + SFT
+scripts/run_multi_agent_episode.py
+envs/browsecomp_plus/             # frozen BrowseComp-Plus adapter
 configs/
-envs/browsecomp_plus/
-agent_loop/
-reward/
-scripts/
+checkpoints/bc_main|bc_sub/
+trajectories/multi_agent/
 third_party/BrowseComp-Plus/
-trajectories/
-checkpoints/
 ```
 
 ## Citation

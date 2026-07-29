@@ -1,0 +1,17 @@
+model_path: /home/jinxu/.cache/huggingface/hub/models--Qwen--Qwen2.5-1.5B-Instruct/snapshots/989aa7980e4cf806f80c7fef2b1adb7bc71aa306
+model_name_or_path: Qwen/Qwen2.5-1.5B-Instruct
+lora_rank: 8
+lora_alpha: 16
+bf16: true
+device: cuda:0
+main_adapter: checkpoints/bc_main
+sub_adapter: checkpoints/bc_sub
+index_path: indexes/bm25
+browsecomp_plus_root: third_party/BrowseComp-Plus
+decrypted_jsonl: data/browsecomp_plus_decrypted.jsonl
+trajectory_dir: trajectories/multi_agent
+max_main_rounds: 3
+initial_budget: 6
+sub_max_turns: 4
+max_jobs_per_spawn: 2
+query_id: null
