@@ -132,4 +132,20 @@ Smoke 已验证：`frac_old=1`，`|A|≈0.8`，`kl_post>0`。
 3. Sub 记录 search token spans；正/负优势按 `r_t` 落到对应 span
 4. 热启动仍 `bc_sub_golddoc`，更低 lr，更长 `grpo_max_response_len`（≥1024）
 
-配置入口：`configs/exp_online_sub_stepprog_grpo.yaml`（smoke）/ `*_full.yaml`。
+配置：`configs/exp_online_sub_stepprog_grpo.yaml`（smoke）/ `*_full.yaml`。
+
+### Smoke（已完成，~3.7h）
+
+```bash
+CUDA_VISIBLE_DEVICES=1 python -u scripts/train_rl.py \
+  --config configs/exp_online_sub_stepprog_grpo.yaml
+```
+
+| epoch | mean prog | frac gnew | \|A\| | kl_post | frac_old | frac_span |
+|------:|----------:|----------:|------:|--------:|---------:|----------:|
+| 0 | 1.26 | 0.50 | 0.057 | 0.022 | 1.0 | 1.0 |
+| 1 | 0.71 | 0.25 | 0.354 | 0.022 | 1.0 | 1.0 |
+
+- **学习信号门控通过**：`frac_old=1`，`kl_post>0`，`frac_span_localized=1`，日志有非零 `prog`/`gnew`；ep1 `|A|` 升高、loss 更负。
+- **进度稳定性谨慎**：ep1 mean prog 相对 ep0 降至约 57%（触发 early_stop streak=1，未满 2 未熔断）。样本量小（4×4），噪声大；**暂不自动开 full**，需更大 `tasks_per_step` 再确认 prog 不持续腰斩。
+- ckpt：`checkpoints/bc_sub_stepprog_grpo`；日志：`outputs/train_online_sub_stepprog_grpo.log`
