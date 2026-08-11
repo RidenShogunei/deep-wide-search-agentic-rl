@@ -12,7 +12,7 @@ class MainAgent:
     def __init__(
         self,
         generate_fn: Callable[..., dict[str, Any]],
-        max_new_tokens: int = 256,
+        max_new_tokens: int = 512,
         temperature: float = 0.2,
     ):
         """
@@ -26,13 +26,15 @@ class MainAgent:
         payload = {
             "question": observation.get("question"),
             "state": observation.get("state"),
+            "search_state": observation.get("search_state"),
             "reports": observation.get("reports"),
             "budget": observation.get("budget"),
         }
         user = (
             "Current planner observation (JSON):\n"
             + json.dumps(payload, ensure_ascii=False, indent=2)
-            + "\n\nDecide SPAWN or ANSWER. Output one JSON object only."
+            + "\n\nUse SearchState (unknown_constraints / hypotheses). "
+            "SPAWN focused multi-hop goals or ANSWER. Output one JSON object only."
         )
         return [
             {"role": "system", "content": MAIN_SYSTEM_PROMPT},

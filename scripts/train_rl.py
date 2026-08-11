@@ -28,7 +28,7 @@ def main():
     )
     ap.add_argument(
         "--exp",
-        choices=["single", "shared", "independent", "alternating"],
+        choices=["single", "shared", "independent", "alternating", "sub_only"],
         default=None,
         help="Override exp mode from config",
     )
@@ -50,10 +50,31 @@ def main():
     if not Path(cfg.index_path).exists():
         raise SystemExit(f"Missing BM25 index at {cfg.index_path}")
 
-    # Load enough tasks for train + eval smoke
-    n_need = max(int(cfg.get("tasks_per_step", 2)), int(cfg.get("eval_n", 4)))
-    tasks = load_decrypted_jsonl(dec)[: max(n_need, 8)]
-    print(f"[train_rl] exp={cfg.exp} tasks={len(tasks)} config={args.config}")
+    all_tasks = load_decrypted_jsonl(dec)
+    # Prefer custom train split (holdout never used for RL updates).
+    if bool(cfg.get("use_train_split", False)):
+        from bc.splits import load_or_create_split
+
+        split_path = Path(cfg.get("split_ids", "data/bc/split_ids.json"))
+        split = load_or_create_split(dec, split_path)
+        train_ids = set(split["train_ids"])
+        holdout_ids = set(split["holdout_ids"])
+        train_tasks = [t for t in all_tasks if str(t.get("query_id")) in train_ids]
+        eval_tasks = [t for t in all_tasks if str(t.get("query_id")) in holdout_ids]
+        # stable order
+        train_tasks.sort(key=lambda t: str(t.get("query_id")))
+        eval_tasks.sort(key=lambda t: str(t.get("query_id")))
+        n_eval = int(cfg.get("eval_n", 4))
+        tasks = train_tasks  # trainer samples train tasks; eval uses prefix of holdout
+        cfg.eval_tasks = eval_tasks[:n_eval] if eval_tasks else train_tasks[:n_eval]
+        print(
+            f"[train_rl] exp={cfg.exp} train_tasks={len(train_tasks)} "
+            f"eval_n={len(cfg.eval_tasks)} config={args.config}"
+        )
+    else:
+        n_need = max(int(cfg.get("tasks_per_step", 2)), int(cfg.get("eval_n", 4)))
+        tasks = all_tasks[: max(n_need, 8)]
+        print(f"[train_rl] exp={cfg.exp} tasks={len(tasks)} config={args.config}")
 
     trainer = AlternatingTrainer(cfg)
     summary = trainer.fit(tasks)

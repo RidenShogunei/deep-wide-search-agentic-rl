@@ -9,6 +9,7 @@ from envs.browsecomp_plus.tools import BrowseCompPlusTools
 
 from .main_agent import MainAgent
 from .schemas import ActionAnswer, ActionSpawn, SpawnJob
+from .search_state import empty_search_state, merge_search_state
 from .sub_agent import SubAgent
 from .trajectory import MultiAgentTrajectoryLogger
 
@@ -29,7 +30,22 @@ class MultiAgentSearchWrapper:
         policy_versions: Optional[dict[str, int]] = None,
         lambda_cost: float = 0.05,
         cost_norm: float = 10.0,
+        alpha_retrieval: float = 0.0,
+        alpha_gold_doc: float = 0.0,
+        alpha_entity_query: float = 0.0,
+        alpha_hop: float = 0.0,
+        alpha_novel_query: float = 0.0,
+        alpha_answer: float = 1.0,
+        alpha_step_progress: float = 0.0,
         generate_fn=None,
+        main_max_new_tokens: int = 512,
+        sub_max_new_tokens: int = 1024,
+        temperature: float = 0.3,
+        main_temperature: Optional[float] = None,
+        sub_temperature: Optional[float] = None,
+        multihop_search: bool = False,
+        enforce_query_guards: bool = True,
+        save_full_trajectories: bool = True,
     ):
         self.dual = dual
         self.tools = tools
@@ -40,11 +56,26 @@ class MultiAgentSearchWrapper:
         self.policy_versions = policy_versions or {"main": 0, "sub": 0}
         self.lambda_cost = lambda_cost
         self.cost_norm = cost_norm
-        self.logger = MultiAgentTrajectoryLogger(trajectory_dir)
+        self.alpha_retrieval = float(alpha_retrieval)
+        self.alpha_gold_doc = float(alpha_gold_doc)
+        self.alpha_entity_query = float(alpha_entity_query)
+        self.alpha_hop = float(alpha_hop)
+        self.alpha_novel_query = float(alpha_novel_query)
+        self.alpha_answer = float(alpha_answer)
+        self.alpha_step_progress = float(alpha_step_progress)
+        self.multihop_search = bool(multihop_search)
+        self.enforce_query_guards = bool(enforce_query_guards)
+        compact = not bool(save_full_trajectories)
+        self.logger = MultiAgentTrajectoryLogger(
+            trajectory_dir,
+            compact=compact,
+            save_episodes=bool(save_full_trajectories),
+            append_jsonl=bool(save_full_trajectories),
+        )
 
         if generate_fn is None:
 
-            def generate_fn(role, messages, max_new_tokens=256, temperature=0.3):
+            def generate_fn(role, messages, max_new_tokens=1024, temperature=0.3):
                 return dual.generate(
                     role,
                     messages,
@@ -53,11 +84,23 @@ class MultiAgentSearchWrapper:
                 )
 
         self.generate_fn = generate_fn
-        self.main = MainAgent(generate_fn=generate_fn)
+        main_t = float(
+            temperature if main_temperature is None else main_temperature
+        )
+        sub_t = float(temperature if sub_temperature is None else sub_temperature)
+        self.main = MainAgent(
+            generate_fn=generate_fn,
+            max_new_tokens=main_max_new_tokens,
+            temperature=main_t,
+        )
         self.sub = SubAgent(
             generate_fn=generate_fn,
             tools=tools,
             max_turns=sub_max_turns,
+            max_new_tokens=sub_max_new_tokens,
+            temperature=sub_t,
+            multihop=self.multihop_search,
+            enforce_query_guards=self.enforce_query_guards,
         )
         self.protocol_guard = False
 
@@ -91,7 +134,13 @@ class MultiAgentSearchWrapper:
         self.main.act = guarded_act  # type: ignore[method-assign]
 
     def run(self, task: dict[str, Any]) -> dict[str, Any]:
-        from rl.reward import compute_episode_reward
+        from rl.reward import (
+            compute_episode_reward,
+            compute_process_metrics,
+            compute_step_progress,
+            gold_in_retrieval_text,
+            retrieval_texts_from_tool_calls,
+        )
 
         question = task.get("question") or task.get("query")
         gold = task.get("answer") or task.get("gold_answer")
@@ -104,6 +153,7 @@ class MultiAgentSearchWrapper:
         budget = int(self.initial_budget)
         reports: list[dict[str, Any]] = []
         state = {"phase": "init", "spawned": 0}
+        search_state = empty_search_state(str(question))
         final_answer = ""
         saw_spawn = False
         saw_sub_search = False
@@ -116,11 +166,14 @@ class MultiAgentSearchWrapper:
         search_widths: list[int] = []
         rl_steps: list[dict[str, Any]] = []
         token_cost = 0
+        retrieval_texts: list[str] = []
+        all_tool_calls: list[dict[str, Any]] = []
 
         for round_id in range(self.max_main_rounds):
             obs = {
                 "question": question,
                 "state": state,
+                "search_state": search_state,
                 "reports": reports,
                 "budget": budget,
             }
@@ -180,16 +233,31 @@ class MultiAgentSearchWrapper:
                     sub_counter += 1
                     sub_obs = {
                         "goal": job.goal,
-                        "context": {"question": question, "round_id": round_id},
+                        "context": {
+                            "question": question,
+                            "round_id": round_id,
+                            "search_state": search_state,
+                        },
                     }
                     sub_out = self.sub.run(
                         goal=job.goal,
                         context=sub_obs["context"],
                         tool_budget=tool_budget,
+                        search_state=search_state,
                     )
                     if sub_out["n_search"] >= 1:
                         saw_sub_search = True
                     report = sub_out["report"]
+                    # Strip training-chrome claims that Main may copy as answers.
+                    if isinstance(report, dict) and report.get("claims"):
+                        cleaned = [
+                            c
+                            for c in report["claims"]
+                            if not str(c).lower().startswith("candidate entity")
+                            and "under investigation" not in str(c).lower()
+                        ]
+                        if cleaned:
+                            report = {**report, "claims": cleaned}
                     saw_sub_report = True
                     n_s = sub_out["n_search"]
                     n_g = sum(
@@ -198,11 +266,27 @@ class MultiAgentSearchWrapper:
                     n_search += n_s
                     n_get_document += n_g
                     search_depths.append(len(sub_out["tool_calls"]))
+                    retrieval_texts.extend(
+                        retrieval_texts_from_tool_calls(sub_out["tool_calls"])
+                    )
+                    all_tool_calls.extend(sub_out["tool_calls"])
+                    sub_queries = [
+                        str((tc.get("args") or {}).get("query") or "")
+                        for tc in sub_out["tool_calls"]
+                        if tc.get("name") == "search"
+                    ]
+                    search_state = merge_search_state(
+                        search_state,
+                        report=report if isinstance(report, dict) else None,
+                        queries=sub_queries,
+                        question=str(question),
+                    )
                     reports.append(
                         {
                             "agent_id": agent_id,
                             "goal": job.goal,
                             "report": report,
+                            "search_state": dict(search_state),
                         }
                     )
                     budget -= max(1, n_s + n_g)
@@ -226,6 +310,8 @@ class MultiAgentSearchWrapper:
                             "response_ids": sub_resp,
                             "response_mask": sub_mask,
                             "action": {"action": "EXECUTE", "goal": job.goal},
+                            "search_spans": list(sub_out.get("search_spans") or []),
+                            "tool_calls": list(sub_out.get("tool_calls") or []),
                         }
                     )
                     self.logger.log(
@@ -248,6 +334,7 @@ class MultiAgentSearchWrapper:
             obs = {
                 "question": question,
                 "state": {"phase": "force_answer"},
+                "search_state": search_state,
                 "reports": reports,
                 "budget": budget,
             }
@@ -285,6 +372,34 @@ class MultiAgentSearchWrapper:
             f"Confidence: 50%"
         )
         ev = self.evaluator.evaluate(question, response, str(gold))
+        proc = compute_process_metrics(
+            question=str(question),
+            gold=str(gold),
+            tool_calls=all_tool_calls,
+            task=task,
+            search_state=search_state,
+        )
+        step_prog = compute_step_progress(
+            question=str(question),
+            gold=str(gold),
+            tool_calls=all_tool_calls,
+            task=task,
+        )
+        # Per-sub step rewards for span-localized GRPO (local state per Sub run).
+        for s in rl_steps:
+            if s.get("role") != "sub":
+                continue
+            local = compute_step_progress(
+                question=str(question),
+                gold=str(gold),
+                tool_calls=list(s.get("tool_calls") or []),
+                task=task,
+            )
+            s["step_rewards"] = list(local.get("step_rewards") or [])
+            s["step_progress"] = local
+            # Drop bulky tool_calls from rl_steps before buffer (spans kept).
+            s.pop("tool_calls", None)
+
         rb = compute_episode_reward(
             answer_score=float(ev.reward),
             n_search=n_search,
@@ -292,10 +407,27 @@ class MultiAgentSearchWrapper:
             spawn_count=spawn_count,
             lambda_cost=self.lambda_cost,
             cost_norm=self.cost_norm,
+            retrieval_hit=float(proc["retrieval_hit"]),
+            alpha_retrieval=self.alpha_retrieval,
+            gold_doc_hit=float(proc["gold_doc_hit"]),
+            alpha_gold_doc=self.alpha_gold_doc,
+            entity_query_frac=float(proc["entity_query_frac"]),
+            alpha_entity_query=self.alpha_entity_query,
+            hop_occurred=float(proc["hop_occurred"]),
+            alpha_hop=self.alpha_hop,
+            novel_query_frac=float(proc["novel_query_frac"]),
+            alpha_novel_query=self.alpha_novel_query,
+            alpha_answer=self.alpha_answer,
+            step_progress_sum=float(step_prog.get("episode_progress") or 0.0),
+            alpha_step_progress=self.alpha_step_progress,
+            n_hypotheses=int(proc["n_hypotheses"]),
+            extras={"process": proc, "step_progress": step_prog},
         )
         # stamp episode reward onto rl steps
         for s in rl_steps:
             s["reward"] = rb.reward
+            s["episode_progress"] = float(step_prog.get("episode_progress") or 0.0)
+            s["any_gold_doc_new"] = float(step_prog.get("any_gold_doc_new") or 0.0)
 
         self.logger.log(
             role="main",
@@ -318,8 +450,17 @@ class MultiAgentSearchWrapper:
                 "gold_answer": gold,
                 "final_answer": final_answer,
                 "answer_score": rb.answer_score,
+                "retrieval_hit": rb.retrieval_hit,
+                "gold_doc_hit": rb.gold_doc_hit,
+                "entity_query_frac": rb.entity_query_frac,
+                "hop_occurred": rb.hop_occurred,
+                "novel_query_frac": rb.novel_query_frac,
+                "episode_progress": float(step_prog.get("episode_progress") or 0.0),
+                "any_gold_doc_new": float(step_prog.get("any_gold_doc_new") or 0.0),
+                "step_progress": step_prog,
                 "cost": rb.cost,
                 "reward": rb.reward,
+                "process": proc,
                 "saw_spawn": saw_spawn,
                 "saw_sub_search": saw_sub_search,
                 "saw_sub_report": saw_sub_report,
@@ -330,6 +471,8 @@ class MultiAgentSearchWrapper:
                 "token_cost": token_cost,
                 "search_depth": search_depths,
                 "search_width": search_widths,
+                "search_state": search_state,
+                "multihop_search": self.multihop_search,
                 "policy_versions": dict(self.policy_versions),
             }
         )
@@ -337,8 +480,18 @@ class MultiAgentSearchWrapper:
             "episode_id": episode_id,
             "final_answer": final_answer,
             "answer_score": rb.answer_score,
+            "retrieval_hit": rb.retrieval_hit,
+            "gold_doc_hit": rb.gold_doc_hit,
+            "entity_query_frac": rb.entity_query_frac,
+            "hop_occurred": rb.hop_occurred,
+            "novel_query_frac": rb.novel_query_frac,
+            "process": proc,
+            "step_progress": step_prog,
+            "episode_progress": float(step_prog.get("episode_progress") or 0.0),
+            "any_gold_doc_new": float(step_prog.get("any_gold_doc_new") or 0.0),
             "reward": float(rb.reward),
             "cost": rb.cost,
+            "search_state": search_state,
             "reports": reports,
             "trajectory_path": str(path),
             "saw_spawn": saw_spawn,
@@ -352,4 +505,5 @@ class MultiAgentSearchWrapper:
             "token_cost": token_cost,
             "search_depth": search_depths,
             "search_width": search_widths,
+            "query_id": task.get("query_id"),
         }

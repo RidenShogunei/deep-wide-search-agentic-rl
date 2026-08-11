@@ -1,0 +1,21 @@
+# Sub LoRA SFT: reward-filtered multihop demos (gold_doc / retrieval + hop)
+# Hot data: gpt5 + o3 teacher runs, train-split only
+role: sub
+data_path: data/bc/sub_sft_multihop_filtered.jsonl
+output_dir: checkpoints/bc_sub_multihop_filtered
+model_path: ""
+model_name_or_path: Qwen/Qwen3.5-9B
+lora_rank: 8
+lora_alpha: 16
+lora_dropout: 0.0
+learning_rate: 1.0e-4
+batch_size: 1
+max_length: 1536
+max_samples: 100000
+# filtered set denser; single-GPU friendly step budget
+max_steps: 1500
+assistant_only: true
+expand_assistant_turns: true
+bf16: true
+seed: 0
+device: cuda:0

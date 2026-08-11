@@ -24,21 +24,28 @@ def steps_to_role_episodes(
         if not resp:
             continue
         mask = step.get("response_mask") or [1] * len(resp)
-        out[role].append(
-            {
-                "episode_id": episode_result.get("episode_id"),
-                "role": role,
-                "agent_id": step.get("agent_id"),
-                "round_id": step.get("round_id"),
-                "policy_version": step.get("policy_version"),
-                "prompt_ids": step.get("prompt_ids") or [],
-                "response_ids": resp,
-                "response_mask": mask,
-                "reward": reward,
-                "group_id": group_id,
-                "advantages": step.get("advantages"),
-            }
-        )
+        row = {
+            "episode_id": episode_result.get("episode_id"),
+            "role": role,
+            "agent_id": step.get("agent_id"),
+            "round_id": step.get("round_id"),
+            "policy_version": step.get("policy_version"),
+            "prompt_ids": step.get("prompt_ids") or [],
+            "response_ids": resp,
+            "response_mask": mask,
+            "reward": reward,
+            "group_id": group_id,
+            "advantages": step.get("advantages"),
+        }
+        if step.get("old_logprobs") is not None:
+            row["old_logprobs"] = step.get("old_logprobs")
+        if step.get("search_spans") is not None:
+            row["search_spans"] = step.get("search_spans")
+        if step.get("step_rewards") is not None:
+            row["step_rewards"] = step.get("step_rewards")
+        if step.get("episode_progress") is not None:
+            row["episode_progress"] = step.get("episode_progress")
+        out[role].append(row)
     return out
 
 

@@ -121,13 +121,26 @@ class DualLoRAModel:
         self,
         role: Role,
         messages: list[dict[str, Any]],
-        max_new_tokens: int = 256,
+        max_new_tokens: int = 1024,
         temperature: float = 0.3,
     ) -> dict[str, Any]:
         self.set_adapter(role)
-        prompt = self.tokenizer.apply_chat_template(
-            messages, tokenize=True, add_generation_prompt=True, return_tensors="pt"
-        )
+        tmpl_kw: dict[str, Any] = {
+            "tokenize": True,
+            "add_generation_prompt": True,
+            "return_tensors": "pt",
+        }
+        try:
+            self.tokenizer.apply_chat_template(
+                [{"role": "user", "content": "x"}],
+                tokenize=False,
+                add_generation_prompt=False,
+                enable_thinking=False,
+            )
+            tmpl_kw["enable_thinking"] = False
+        except TypeError:
+            pass
+        prompt = self.tokenizer.apply_chat_template(messages, **tmpl_kw)
         if hasattr(prompt, "input_ids"):
             input_ids = prompt.input_ids.to(self.device)
         else:

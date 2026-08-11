@@ -31,12 +31,22 @@ class StepRecord:
 
 
 class MultiAgentTrajectoryLogger:
-    def __init__(self, out_dir: str | Path):
+    def __init__(
+        self,
+        out_dir: str | Path,
+        *,
+        compact: bool = False,
+        save_episodes: bool = True,
+        append_jsonl: bool = True,
+    ):
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.episode_id = str(uuid.uuid4())
         self.steps: list[StepRecord] = []
         self.jsonl_path = self.out_dir / "trajectories.jsonl"
+        self.compact = bool(compact)
+        self.save_episodes = bool(save_episodes)
+        self.append_jsonl = bool(append_jsonl)
 
     def new_episode(self, episode_id: str | None = None) -> str:
         self.episode_id = episode_id or str(uuid.uuid4())
@@ -65,24 +75,45 @@ class MultiAgentTrajectoryLogger:
             role=role,
             agent_id=agent_id,
             round_id=round_id,
-            observation=observation,
+            observation=observation if not self.compact else {
+                "question": (observation or {}).get("question"),
+                "goal": (observation or {}).get("goal"),
+            },
             action=action,
-            tool_calls=tool_calls or [],
+            tool_calls=tool_calls or [] if not self.compact else [
+                {
+                    "name": tc.get("name"),
+                    "args": tc.get("args"),
+                    "result_summary": (tc.get("result_summary") or "")[:240],
+                }
+                for tc in (tool_calls or [])
+            ],
             report=report,
             reward=reward,
             policy_version=policy_version,
             advantages=advantages,
-            prompt_ids=prompt_ids or [],
-            response_ids=response_ids or [],
-            response_mask=response_mask or [],
+            prompt_ids=[] if self.compact else (prompt_ids or []),
+            response_ids=[] if self.compact else (response_ids or []),
+            response_mask=[] if self.compact else (response_mask or []),
         )
         self.steps.append(rec)
-        with self.jsonl_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec.to_dict(), ensure_ascii=False) + "\n")
+        if self.append_jsonl and not self.compact:
+            with self.jsonl_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec.to_dict(), ensure_ascii=False) + "\n")
         return rec
 
     def save_episode(self, meta: Optional[dict[str, Any]] = None) -> Path:
         path = self.out_dir / f"episode_{self.episode_id}.json"
+        if not self.save_episodes:
+            # Still return a path for API compatibility; write tiny stub.
+            stub = {
+                "episode_id": self.episode_id,
+                "meta": meta or {},
+                "n_steps": len(self.steps),
+                "compact": True,
+            }
+            path.write_text(json.dumps(stub, ensure_ascii=False), encoding="utf-8")
+            return path
         payload = {
             "episode_id": self.episode_id,
             "steps": [s.to_dict() for s in self.steps],

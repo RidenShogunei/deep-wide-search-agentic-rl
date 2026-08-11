@@ -1,0 +1,20 @@
+# Sub LoRA SFT: multi-hop demos (constraint → entity hop)
+role: sub
+data_path: data/bc/sub_sft_multihop.jsonl
+output_dir: checkpoints/bc_sub_multihop
+model_path: ""
+model_name_or_path: Qwen/Qwen3.5-9B
+lora_rank: 8
+lora_alpha: 16
+lora_dropout: 0.0
+learning_rate: 1.0e-4
+batch_size: 1
+max_length: 4096
+max_samples: 100000
+# ~425 demos × multi assistant turns; ~2–3 epochs worth
+max_steps: 1200
+assistant_only: true
+expand_assistant_turns: true
+bf16: true
+seed: 0
+device: cuda

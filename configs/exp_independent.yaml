@@ -25,6 +25,8 @@ max_main_rounds: 2
 initial_budget: 4
 sub_max_turns: 3
 max_jobs_per_spawn: 1
+main_max_new_tokens: 512
+sub_max_new_tokens: 1024
 
 epochs: 1
 tasks_per_step: 2

@@ -174,7 +174,11 @@ def generate_bc_datasets(
     out_main: str | Path,
     out_sub: str | Path,
     n: int = 64,
+    allowed_ids: set[str] | None = None,
+    drop_sub_answer_leak: bool = True,
 ) -> dict[str, int]:
+    from bc.splits import message_blob_has_answer
+
     decrypted_jsonl = Path(decrypted_jsonl)
     out_main = Path(out_main)
     out_sub = Path(out_sub)
@@ -183,18 +187,33 @@ def generate_bc_datasets(
 
     main_n = sub_n = 0
     n_tasks = 0
+    n_sub_drop = 0
     with decrypted_jsonl.open("r", encoding="utf-8") as fin, out_main.open(
         "w", encoding="utf-8"
     ) as fmain, out_sub.open("w", encoding="utf-8") as fsub:
-        for i, line in enumerate(fin):
-            if i >= n:
+        for line in fin:
+            if n_tasks >= n:
                 break
             row = json.loads(line)
+            qid = str(row.get("query_id"))
+            if allowed_ids is not None and qid not in allowed_ids:
+                continue
             n_tasks += 1
+            answer = str(row.get("answer") or "")
             for d in build_main_demos(row):
                 fmain.write(json.dumps(d, ensure_ascii=False) + "\n")
                 main_n += 1
             for d in build_sub_demos(row):
+                if drop_sub_answer_leak and message_blob_has_answer(
+                    d["messages"], answer
+                ):
+                    n_sub_drop += 1
+                    continue
                 fsub.write(json.dumps(d, ensure_ascii=False) + "\n")
                 sub_n += 1
-    return {"n_tasks": n_tasks, "n_main": main_n, "n_sub": sub_n}
+    return {
+        "n_tasks": n_tasks,
+        "n_main": main_n,
+        "n_sub": sub_n,
+        "n_sub_dropped_answer_leak": n_sub_drop,
+    }

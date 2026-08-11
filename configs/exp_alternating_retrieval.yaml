@@ -1,0 +1,49 @@
+# Alternating GRPO with retrieval-hit shaping from BC v5
+# R = answer_score + alpha_retrieval * retrieval_hit - lambda_cost * cost
+exp: alternating
+model_path: ""
+model_name_or_path: Qwen/Qwen3.5-9B
+lora_rank: 8
+lora_alpha: 16
+bf16: true
+device: cuda:0
+learning_rate: 1.0e-5
+seed: 0
+
+main_adapter: checkpoints/bc_main
+sub_adapter: checkpoints/bc_sub
+main_ckpt_dir: checkpoints/rl_main_ret
+sub_ckpt_dir: checkpoints/rl_sub_ret
+
+index_path: indexes/bm25
+browsecomp_plus_root: third_party/BrowseComp-Plus
+decrypted_jsonl: data/browsecomp_plus_decrypted.jsonl
+split_ids: data/bc/split_ids.json
+use_train_split: true
+top_k: 5
+snippet_max_tokens: 512
+include_get_document: false
+evaluator_mode: exact_match
+
+trajectory_dir: trajectories/rl_alternating_retrieval
+outputs_dir: outputs/rl_retrieval
+max_main_rounds: 3
+initial_budget: 6
+sub_max_turns: 4
+max_jobs_per_spawn: 2
+main_max_new_tokens: 512
+sub_max_new_tokens: 512
+
+epochs: 4
+tasks_per_step: 6
+group_size: 2
+eval_n: 8
+lambda_cost: 0.05
+cost_norm: 10.0
+alpha_retrieval: 0.3
+protocol_guard: false
+temperature: 0.7
+
+rollout_backend: local_hf
+grpo_max_seq_len: 1024
+grpo_max_response_len: 512

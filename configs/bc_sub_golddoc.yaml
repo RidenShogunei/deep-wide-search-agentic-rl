@@ -1,0 +1,25 @@
+# Sub LoRA SFT: gold-doc search-step BC (hard gdoc filter + hit-step upsample)
+# Hot-start from best multihop Sub (not offline GRPO)
+role: sub
+data_path: data/bc/sub_sft_golddoc_steps.jsonl
+output_dir: checkpoints/bc_sub_golddoc
+init_adapter: checkpoints/bc_sub_multihop
+model_path: ""
+model_name_or_path: Qwen/Qwen3.5-9B
+lora_rank: 8
+lora_alpha: 16
+lora_dropout: 0.0
+learning_rate: 5.0e-5
+batch_size: 1
+max_length: 1536
+max_samples: 100000
+max_steps: 1500
+assistant_only: true
+# Rows are already step-expanded in the jsonl
+expand_assistant_turns: false
+oversample_tags:
+  golddoc_step_hit: 1
+  golddoc_report: 1
+bf16: true
+seed: 0
+device: cuda:0

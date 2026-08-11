@@ -42,7 +42,9 @@ def main():
     tools = BrowseCompPlusTools.from_bm25(
         index_path=ROOT / cfg["index_path"],
         browsecomp_plus_root=ROOT / cfg.get("browsecomp_plus_root", "third_party/BrowseComp-Plus"),
-        k=5,
+        k=int(cfg.get("top_k", 5)),
+        snippet_max_tokens=int(cfg.get("snippet_max_tokens", 512)),
+        include_get_document=bool(cfg.get("include_get_document", False)),
     )
 
     dual = DualLoRAModel(
@@ -79,6 +81,8 @@ def main():
         initial_budget=int(cfg.get("initial_budget", 6)),
         sub_max_turns=int(cfg.get("sub_max_turns", 4)),
         max_jobs_per_spawn=int(cfg.get("max_jobs_per_spawn", 2)),
+        main_max_new_tokens=int(cfg.get("main_max_new_tokens", 512)),
+        sub_max_new_tokens=int(cfg.get("sub_max_new_tokens", 1024)),
     )
 
     # Protocol guard for small smoke models: ensure SPAWN on first turn;

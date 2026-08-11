@@ -47,12 +47,33 @@ python train.py
 
 ### 2) Behavioral cloning (SFT)
 
+SFT uses **our** `bc/train_bc.py` (Transformers + PEFT + Accelerate), **not** veRL.
+veRL is only used later for GRPO (`rl/grpo_verl.py`).
+
 ```bash
-python bc/build_dataset.py --n 32
+# Preferred for Sub: official runs → Sub demos (**train split only**, drops answer leaks)
+python bc/convert_runs_to_sub_sft.py \
+  --runs data/decrypted_run_files/bm25/gpt5.jsonl \
+  --out data/bc/sub_sft.jsonl --n 200
+# Split file: data/bc/split_ids.json (80% train / 20% holdout). Never train on holdout.
+
+# Main still uses gold-evidence teacher (or extend similarly later)
+python bc/build_dataset.py --n 64   # also writes data/bc/main_sft.jsonl
+
+# Single GPU
+CUDA_VISIBLE_DEVICES=1 python bc/train_bc.py --config configs/bc_sub.yaml
+
+# Multi GPU (e.g. 4× A100)
+CUDA_VISIBLE_DEVICES=0,1,2,3 accelerate launch --num_processes 4 --mixed_precision bf16 \
+  bc/train_bc.py --config configs/bc_sub.yaml
+
 python bc/train_bc.py --config configs/bc_main.yaml
-python bc/train_bc.py --config configs/bc_sub.yaml
 # → checkpoints/bc_main/ , checkpoints/bc_sub/
 ```
+
+> Official runs are single-agent `search` trajectories. `convert_runs_to_sub_sft.py`
+> cuts them into Main-like goals + Sub tool turns + JSON reports (optionally adds
+> `get_document` on the top hit so the Sub protocol matches our runtime).
 
 Multi-agent episode check:
 
@@ -115,6 +136,13 @@ third_party/BrowseComp-Plus/
 Artifacts (`data/`, `indexes/`, `checkpoints/`, `trajectories/`, `outputs/`) are gitignored.
 
 ---
+
+## veRL usage (Route B)
+
+We **do not fork veRL**. GRPO math comes from `verl.trainer.ppo.core_algos`
+(`rl/grpo_verl.py`). Optional faster rollout is planned as a pluggable backend
+(`rl/verl_bridge/`, see `docs/ROUTE_B_VERL_BRIDGE.md`): Main/Sub protocol and
+alternating updates stay in this repo.
 
 ## Citation
 

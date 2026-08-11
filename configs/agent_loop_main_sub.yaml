@@ -1,0 +1,11 @@
+# Route B (optional): point veRL agent_loop_config at this file later.
+# Example (do not enable until B3 is implemented):
+#
+#   default_agent_loop: main_sub_browsecomp
+#   # or fully-qualified:
+#   # _target_: rl.verl_bridge.main_sub_agent_loop.MainSubAgentLoop
+#
+# Alternating GRPO updates remain in this repo (AlternatingTrainer), not RayPPOTrainer.
+
+name: main_sub_browsecomp
+note: "Scaffold only — see docs/ROUTE_B_VERL_BRIDGE.md"

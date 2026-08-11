@@ -64,7 +64,7 @@ class PolicyWorker:
     def generate(
         self,
         messages: list[dict[str, Any]],
-        max_new_tokens: int = 256,
+        max_new_tokens: int = 1024,
         temperature: float = 0.3,
     ) -> dict[str, Any]:
         peft = self._peft()
@@ -124,8 +124,20 @@ class PolicyWorker:
             except (ValueError, KeyError):
                 pass
         self.set_trainable(True)
+        max_seq_len = int(getattr(self, "grpo_max_seq_len", 4096) or 4096)
+        max_response_len = int(getattr(self, "grpo_max_response_len", 2048) or 2048)
+        microbatch_size = int(getattr(self, "grpo_microbatch_size", 1) or 1)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         metrics = grpo_update(
-            peft, self.tokenizer, self.optimizer, batch, self.device
+            peft,
+            self.tokenizer,
+            self.optimizer,
+            batch,
+            self.device,
+            max_seq_len=max_seq_len,
+            max_response_len=max_response_len,
+            microbatch_size=microbatch_size,
         )
         self.policy_version += 1
         metrics["policy_version"] = float(self.policy_version)

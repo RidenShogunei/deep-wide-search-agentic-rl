@@ -4,14 +4,23 @@ lora_rank: 8
 lora_alpha: 16
 bf16: true
 device: cuda:0
-main_adapter: null
-sub_adapter: null
+main_adapter: checkpoints/bc_main
+sub_adapter: checkpoints/bc_sub
 index_path: indexes/bm25
 browsecomp_plus_root: third_party/BrowseComp-Plus
 decrypted_jsonl: data/browsecomp_plus_decrypted.jsonl
 trajectory_dir: trajectories/multi_agent
+eval_trajectory_dir: trajectories/eval_holdout_multi_agent
 max_main_rounds: 3
 initial_budget: 6
 sub_max_turns: 4
 max_jobs_per_spawn: 2
+top_k: 5
+# BrowseComp-Plus official main-eval: search-only, 512 tokens/snippet (Qwen3-0.6B tok)
+snippet_max_tokens: 512
+include_get_document: false
+lambda_cost: 0.05
+cost_norm: 10.0
+main_max_new_tokens: 512
+sub_max_new_tokens: 1024
 query_id: null

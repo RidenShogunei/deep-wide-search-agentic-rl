@@ -1,0 +1,26 @@
+# Holdout eval for retrieval-hit Alternating GRPO checkpoints
+model_path: ""
+model_name_or_path: Qwen/Qwen3.5-9B
+lora_rank: 8
+lora_alpha: 16
+bf16: true
+device: cuda:0
+main_adapter: checkpoints/rl_main_ret
+sub_adapter: checkpoints/rl_sub_ret
+index_path: indexes/bm25
+browsecomp_plus_root: third_party/BrowseComp-Plus
+decrypted_jsonl: data/browsecomp_plus_decrypted.jsonl
+trajectory_dir: trajectories/rl_ret_holdout
+eval_trajectory_dir: trajectories/rl_ret_holdout
+max_main_rounds: 3
+initial_budget: 6
+sub_max_turns: 4
+max_jobs_per_spawn: 2
+top_k: 5
+snippet_max_tokens: 512
+include_get_document: false
+lambda_cost: 0.05
+cost_norm: 10.0
+alpha_retrieval: 0.0
+main_max_new_tokens: 512
+sub_max_new_tokens: 512

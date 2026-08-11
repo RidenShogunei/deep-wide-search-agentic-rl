@@ -1,0 +1,50 @@
+# Naive Alternating GRPO from BC v5 (search-only main-eval tools)
+# Reward: R = answer_score - lambda_cost * (n_search + n_get) / cost_norm
+exp: alternating
+model_path: ""
+model_name_or_path: Qwen/Qwen3.5-9B
+lora_rank: 8
+lora_alpha: 16
+bf16: true
+device: cuda:0
+learning_rate: 1.0e-5
+
+# Hot-start from cleaned BC SFT
+main_adapter: checkpoints/bc_main
+sub_adapter: checkpoints/bc_sub
+main_ckpt_dir: checkpoints/rl_main_naive
+sub_ckpt_dir: checkpoints/rl_sub_naive
+
+index_path: indexes/bm25
+browsecomp_plus_root: third_party/BrowseComp-Plus
+decrypted_jsonl: data/browsecomp_plus_decrypted.jsonl
+split_ids: data/bc/split_ids.json
+use_train_split: true
+top_k: 5
+snippet_max_tokens: 512
+include_get_document: false
+evaluator_mode: exact_match
+
+trajectory_dir: trajectories/rl_alternating_naive
+outputs_dir: outputs/rl_naive
+max_main_rounds: 3
+initial_budget: 6
+sub_max_turns: 4
+max_jobs_per_spawn: 2
+main_max_new_tokens: 512
+sub_max_new_tokens: 512
+
+# Modest scale for first naive run
+epochs: 2
+tasks_per_step: 4
+group_size: 2
+eval_n: 8
+lambda_cost: 0.05
+cost_norm: 10.0
+protocol_guard: false
+temperature: 0.7
+
+rollout_backend: local_hf
+# Avoid GRPO OOM on A100-40GB
+grpo_max_seq_len: 1024
+grpo_max_response_len: 512

@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Evaluate Main+Sub multi-agent on the custom holdout split.
+
+Uses trained LoRA adapters; no protocol_guard (model decides SPAWN/ANSWER).
+
+Example:
+  CUDA_VISIBLE_DEVICES=0 python scripts/eval_holdout_multi_agent.py \\
+    --config configs/multi_agent.yaml \\
+    --out outputs/eval_holdout_multi_agent.jsonl
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from bc.splits import load_or_create_split
+from envs.browsecomp_plus.dataset import load_decrypted_jsonl
+from envs.browsecomp_plus.evaluator import BrowseCompPlusEvaluator
+from envs.browsecomp_plus.tools import BrowseCompPlusTools
+from multi_agent.dual_lora import DualLoRAModel
+from multi_agent.wrapper import MultiAgentSearchWrapper
+
+
+def _resolve_model(cfg) -> str:
+    p = cfg.get("model_path")
+    if p and Path(p).exists():
+        return str(p)
+    return str(cfg.get("model_name_or_path", "Qwen/Qwen3.5-9B"))
+
+
+def _has_adapter(p: Path, role: str) -> bool:
+    return (p / "adapter_config.json").exists() or (
+        p / role / "adapter_config.json"
+    ).exists()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--config", type=Path, default=ROOT / "configs" / "multi_agent.yaml")
+    ap.add_argument(
+        "--split",
+        type=Path,
+        default=ROOT / "data" / "bc" / "split_ids.json",
+    )
+    ap.add_argument(
+        "--out",
+        type=Path,
+        default=ROOT / "outputs" / "eval_holdout_multi_agent.jsonl",
+    )
+    ap.add_argument(
+        "--summary",
+        type=Path,
+        default=ROOT / "outputs" / "eval_holdout_multi_agent_summary.json",
+    )
+    ap.add_argument("--limit", type=int, default=0, help="Max holdout tasks (0=all)")
+    ap.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip query_ids already present in --out",
+    )
+    ap.add_argument(
+        "--shard",
+        type=str,
+        default="",
+        help="Optional k/n shard of the selected task list (0-based k)",
+    )
+    ap.add_argument(
+        "--ids-file",
+        type=Path,
+        default=None,
+        help="Optional JSON list of query_ids to evaluate (intersects holdout)",
+    )
+    ap.add_argument(
+        "--skip-ids-file",
+        type=Path,
+        default=None,
+        help="Optional JSON list of query_ids to skip (in addition to --resume)",
+    )
+    ap.add_argument("--temperature", type=float, default=0.0)
+    args = ap.parse_args()
+
+    cfg = yaml.safe_load(args.config.read_text())
+    dec = ROOT / cfg["decrypted_jsonl"]
+    split = load_or_create_split(dec, args.split)
+    holdout = set(split["holdout_ids"])
+
+    all_tasks = load_decrypted_jsonl(dec)
+    tasks = [t for t in all_tasks if str(t.get("query_id")) in holdout]
+    # stable order
+    tasks.sort(
+        key=lambda t: (
+            0,
+            int(t["query_id"]),
+        )
+        if str(t["query_id"]).isdigit()
+        else (1, str(t["query_id"]))
+    )
+    if args.ids_file is not None:
+        want = {str(x) for x in json.loads(args.ids_file.read_text())}
+        tasks = [t for t in tasks if str(t.get("query_id")) in want]
+    if args.limit > 0:
+        tasks = tasks[: args.limit]
+    if args.shard:
+        try:
+            k_s, n_s = args.shard.split("/", 1)
+            k, n = int(k_s), int(n_s)
+        except Exception as e:
+            raise SystemExit(f"invalid --shard {args.shard!r}, expected k/n") from e
+        if n <= 0 or k < 0 or k >= n:
+            raise SystemExit(f"invalid --shard {args.shard!r}: need 0<=k<n")
+        tasks = [t for i, t in enumerate(tasks) if i % n == k]
+        print(f"[eval] shard={k}/{n} selected={len(tasks)}")
+
+    done: set[str] = set()
+    if args.resume and args.out.exists():
+        with args.out.open("r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    done.add(str(json.loads(line).get("query_id")))
+                except Exception:
+                    continue
+        print(f"[eval] resume: skip {len(done)} done")
+    if args.skip_ids_file is not None:
+        skip = {str(x) for x in json.loads(args.skip_ids_file.read_text())}
+        done |= skip
+        print(f"[eval] skip-ids-file: +{len(skip)} (done_total={len(done)})")
+
+    pending = [t for t in tasks if str(t.get("query_id")) not in done]
+    print(
+        f"[eval] holdout={len(holdout)} selected={len(tasks)} "
+        f"pending={len(pending)} device={cfg.get('device', 'cuda')}"
+    )
+
+    tools = BrowseCompPlusTools.from_bm25(
+        index_path=ROOT / cfg["index_path"],
+        browsecomp_plus_root=ROOT
+        / cfg.get("browsecomp_plus_root", "third_party/BrowseComp-Plus"),
+        k=int(cfg.get("top_k", 5)),
+        snippet_max_tokens=int(cfg.get("snippet_max_tokens", 512)),
+        include_get_document=bool(cfg.get("include_get_document", False)),
+    )
+
+    dual = DualLoRAModel(
+        model_path=_resolve_model(cfg),
+        device=cfg.get("device", "cuda"),
+        bf16=bool(cfg.get("bf16", True)),
+        lora_rank=int(cfg.get("lora_rank", 8)),
+        lora_alpha=int(cfg.get("lora_alpha", 16)),
+    )
+    main_ck = ROOT / cfg.get("main_adapter", "checkpoints/bc_main")
+    sub_ck = ROOT / cfg.get("sub_adapter", "checkpoints/bc_sub")
+    if not _has_adapter(main_ck, "main"):
+        raise SystemExit(f"missing main adapter: {main_ck}")
+    if not _has_adapter(sub_ck, "sub"):
+        raise SystemExit(f"missing sub adapter: {sub_ck}")
+    print(f"[eval] load main={main_ck}")
+    dual.load_adapter("main", main_ck)
+    print(f"[eval] load sub={sub_ck}")
+    dual.load_adapter("sub", sub_ck)
+
+    traj_dir = ROOT / cfg.get(
+        "eval_trajectory_dir", "trajectories/eval_holdout_multi_agent"
+    )
+    wrapper = MultiAgentSearchWrapper(
+        dual=dual,
+        tools=tools,
+        evaluator=BrowseCompPlusEvaluator(mode="exact_match"),
+        trajectory_dir=str(traj_dir),
+        max_main_rounds=int(cfg.get("max_main_rounds", 3)),
+        initial_budget=int(cfg.get("initial_budget", 6)),
+        sub_max_turns=int(cfg.get("sub_max_turns", 4)),
+        max_jobs_per_spawn=int(cfg.get("max_jobs_per_spawn", 2)),
+        main_max_new_tokens=int(cfg.get("main_max_new_tokens", 512)),
+        sub_max_new_tokens=int(cfg.get("sub_max_new_tokens", 1024)),
+        lambda_cost=float(cfg.get("lambda_cost", 0.05)),
+        cost_norm=float(cfg.get("cost_norm", 10.0)),
+        multihop_search=bool(cfg.get("multihop_search", False)),
+        enforce_query_guards=bool(cfg.get("enforce_query_guards", True)),
+    )
+    # greedy-ish eval
+    wrapper.main.temperature = float(args.temperature)
+    wrapper.sub.temperature = float(args.temperature)
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    mode = "a" if args.resume else "w"
+
+    n_ok = n_err = n_correct = 0
+    sum_reward = 0.0
+    t0 = time.time()
+    with args.out.open(mode, encoding="utf-8") as fout:
+        for i, task in enumerate(pending, 1):
+            qid = str(task.get("query_id"))
+            t_ep = time.time()
+            try:
+                # normalize keys for wrapper
+                row = {
+                    **task,
+                    "question": task.get("question") or task.get("query"),
+                    "answer": task.get("answer") or task.get("gold_answer"),
+                }
+                result = wrapper.run(row)
+                correct = float(result.get("answer_score") or 0.0) >= 0.5
+                rec = {
+                    "query_id": qid,
+                    "correct": correct,
+                    "answer_score": result.get("answer_score"),
+                    "reward": result.get("reward"),
+                    "cost": result.get("cost"),
+                    "final_answer": result.get("final_answer"),
+                    "gold_answer": row.get("answer"),
+                    "saw_spawn": result.get("saw_spawn"),
+                    "saw_sub_search": result.get("saw_sub_search"),
+                    "saw_sub_report": result.get("saw_sub_report"),
+                    "n_reports": result.get("n_reports"),
+                    "n_search": result.get("n_search"),
+                    "n_get_document": result.get("n_get_document"),
+                    "spawn_count": result.get("spawn_count"),
+                    "trajectory_path": result.get("trajectory_path"),
+                    "seconds": round(time.time() - t_ep, 2),
+                    "error": None,
+                }
+                n_ok += 1
+                n_correct += int(correct)
+                sum_reward += float(result.get("reward") or 0.0)
+            except Exception as e:
+                n_err += 1
+                rec = {
+                    "query_id": qid,
+                    "correct": False,
+                    "error": str(e)[:500],
+                    "seconds": round(time.time() - t_ep, 2),
+                }
+            fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            fout.flush()
+            done_n = n_ok + n_err
+            acc = n_correct / max(1, n_ok)
+            print(
+                f"[{done_n}/{len(pending)}] qid={qid} "
+                f"correct={rec.get('correct')} "
+                f"ans={str(rec.get('final_answer') or '')[:60]!r} "
+                f"acc={acc:.3f} err={n_err} "
+                f"sec={rec.get('seconds')}"
+            )
+
+    # full summary including resumed rows
+    all_rows = []
+    if args.out.exists():
+        with args.out.open("r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    all_rows.append(json.loads(line))
+                except Exception:
+                    continue
+    scored = [r for r in all_rows if r.get("error") is None]
+    summary = {
+        "out": str(args.out),
+        "n_rows": len(all_rows),
+        "n_scored": len(scored),
+        "n_errors": sum(1 for r in all_rows if r.get("error")),
+        "accuracy": (
+            sum(1 for r in scored if r.get("correct")) / len(scored) if scored else 0.0
+        ),
+        "mean_reward": (
+            sum(float(r.get("reward") or 0) for r in scored) / len(scored)
+            if scored
+            else 0.0
+        ),
+        "mean_answer_score": (
+            sum(float(r.get("answer_score") or 0) for r in scored) / len(scored)
+            if scored
+            else 0.0
+        ),
+        "frac_saw_spawn": (
+            sum(1 for r in scored if r.get("saw_spawn")) / len(scored) if scored else 0.0
+        ),
+        "frac_saw_sub_search": (
+            sum(1 for r in scored if r.get("saw_sub_search")) / len(scored)
+            if scored
+            else 0.0
+        ),
+        "frac_saw_sub_report": (
+            sum(1 for r in scored if r.get("saw_sub_report")) / len(scored)
+            if scored
+            else 0.0
+        ),
+        "elapsed_sec_this_run": round(time.time() - t0, 1),
+        "holdout_size": len(holdout),
+        "main_adapter": str(main_ck),
+        "sub_adapter": str(sub_ck),
+        "protocol_guard": False,
+        "temperature": args.temperature,
+    }
+    args.summary.parent.mkdir(parents=True, exist_ok=True)
+    args.summary.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    print("EVAL_HOLDOUT_OK")
+
+
+if __name__ == "__main__":
+    main()

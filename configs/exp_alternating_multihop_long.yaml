@@ -1,0 +1,68 @@
+# Long Alternating GRPO with multihop process rewards (veRL GRPO ops)
+# Hot-start: old Main + Sub multihop SFT
+# R = ans + α_gdoc·gold_doc_hit + α_ent·entity_frac + α_hop·hop
+#     + α_ret·retrieval_hit + α_nov·novel_frac − λ·cost
+exp: alternating
+model_path: ""
+model_name_or_path: Qwen/Qwen3.5-9B
+lora_rank: 8
+lora_alpha: 16
+bf16: true
+device: cuda:0
+learning_rate: 1.0e-5
+seed: 0
+
+main_adapter: checkpoints/bc_main
+sub_adapter: checkpoints/bc_sub_multihop
+# Only latest + best (overwrite); no per-epoch versioned dirs
+main_ckpt_dir: checkpoints/rl_main_mh
+sub_ckpt_dir: checkpoints/rl_sub_mh
+main_ckpt_best_dir: checkpoints/rl_main_mh_best
+sub_ckpt_best_dir: checkpoints/rl_sub_mh_best
+ckpt_save_every: 4
+ckpt_keep_best: true
+
+index_path: indexes/bm25
+browsecomp_plus_root: third_party/BrowseComp-Plus
+decrypted_jsonl: data/browsecomp_plus_decrypted.jsonl
+split_ids: data/bc/split_ids.json
+use_train_split: true
+top_k: 5
+snippet_max_tokens: 512
+include_get_document: false
+evaluator_mode: exact_match
+
+# Compact process logs instead of huge episode dumps
+trajectory_dir: trajectories/rl_mh_long
+outputs_dir: outputs/rl_mh_long
+save_full_trajectories: false
+
+max_main_rounds: 3
+initial_budget: 12
+sub_max_turns: 6
+max_jobs_per_spawn: 2
+main_max_new_tokens: 512
+sub_max_new_tokens: 512
+multihop_search: true
+enforce_query_guards: true
+protocol_guard: false
+temperature: 0.7
+
+# Longer run for trend analysis
+epochs: 12
+tasks_per_step: 6
+group_size: 4
+eval_n: 8
+lambda_cost: 0.05
+cost_norm: 12.0
+alpha_retrieval: 0.15
+alpha_gold_doc: 0.40
+alpha_entity_query: 0.15
+alpha_hop: 0.15
+alpha_novel_query: 0.10
+
+rollout_backend: local_hf
+# OOM-safe GRPO: microbatch=1 + short seq (graphs freed per sample)
+grpo_microbatch_size: 1
+grpo_max_seq_len: 768
+grpo_max_response_len: 384

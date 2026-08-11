@@ -1,3 +1,4 @@
+# Main LoRA SFT: longer context so ANSWER obs (question+reports) fit
 role: main
 data_path: data/bc/main_sft.jsonl
 output_dir: checkpoints/bc_main
@@ -8,8 +9,12 @@ lora_alpha: 16
 lora_dropout: 0.0
 learning_rate: 1.0e-4
 batch_size: 1
-max_length: 768
-max_samples: 64
-max_steps: 40
+# ANSWER mean~2267; 3072 covers ~93% answer demos (was ~1% at 1024)
+max_length: 3072
+max_samples: 100000
+max_steps: 1200
+assistant_only: true
+expand_assistant_turns: true
 bf16: true
+seed: 0
 device: cuda

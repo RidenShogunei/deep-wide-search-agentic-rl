@@ -1,9 +1,10 @@
-"""Simple Phase-3 reward: answer_score - lambda * cost."""
+"""Phase-3 / multihop reward: answer + process shaping - cost."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+import re
+from dataclasses import asdict, dataclass, field
+from typing import Any, Iterable
 
 
 @dataclass
@@ -14,6 +15,243 @@ class RewardBreakdown:
     n_search: int
     n_get_document: int
     spawn_count: int
+    retrieval_hit: float = 0.0
+    gold_doc_hit: float = 0.0
+    entity_query_frac: float = 0.0
+    hop_occurred: float = 0.0
+    novel_query_frac: float = 0.0
+    n_hypotheses: int = 0
+    extras: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        return d
+
+
+def _normalize(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").lower()).strip()
+
+
+def gold_in_retrieval_text(gold: str, texts: Iterable[str]) -> bool:
+    """True if gold (or any `;`-separated segment) appears in any retrieval text."""
+    blob = _normalize("\n".join(str(t) for t in texts if t))
+    if not blob:
+        return False
+    g = _normalize(str(gold or ""))
+    if not g:
+        return False
+    parts = [p.strip() for p in re.split(r"\s*;\s*", g) if p.strip()]
+    if not parts:
+        parts = [g]
+    return any(p in blob for p in parts)
+
+
+def retrieval_texts_from_tool_calls(tool_calls: list[dict[str, Any]]) -> list[str]:
+    """Collect search snippet / summary text from Sub tool_calls."""
+    out: list[str] = []
+    for tc in tool_calls or []:
+        if (tc.get("name") or "") != "search":
+            continue
+        summary = tc.get("result_summary")
+        if summary:
+            out.append(str(summary))
+        meta = tc.get("metadata") or {}
+        for row in meta.get("results") or []:
+            if not isinstance(row, dict):
+                continue
+            snip = row.get("snippet") or row.get("text") or ""
+            title = row.get("title") or ""
+            if title or snip:
+                out.append(f"{title}\n{snip}")
+    return out
+
+
+def docids_from_tool_calls(tool_calls: list[dict[str, Any]]) -> set[str]:
+    ids: set[str] = set()
+    for tc in tool_calls or []:
+        if (tc.get("name") or "") != "search":
+            continue
+        for row in (tc.get("metadata") or {}).get("results") or []:
+            if isinstance(row, dict) and row.get("docid") is not None:
+                ids.add(str(row["docid"]))
+    return ids
+
+
+def queries_from_tool_calls(tool_calls: list[dict[str, Any]]) -> list[str]:
+    out: list[str] = []
+    for tc in tool_calls or []:
+        if (tc.get("name") or "") != "search":
+            continue
+        q = (tc.get("args") or {}).get("query") or (tc.get("metadata") or {}).get(
+            "query"
+        )
+        if q:
+            out.append(str(q))
+    return out
+
+
+def gold_doc_ids_from_task(task: dict[str, Any] | None) -> set[str]:
+    if not task:
+        return set()
+    ids: set[str] = set()
+    for key in ("gold_docs", "evidence_docs"):
+        for d in task.get(key) or []:
+            if isinstance(d, dict):
+                for k in ("docid", "id", "doc_id"):
+                    if d.get(k) is not None:
+                        ids.add(str(d[k]))
+            else:
+                ids.add(str(d))
+    return ids
+
+
+def compute_process_metrics(
+    *,
+    question: str,
+    gold: str,
+    tool_calls: list[dict[str, Any]],
+    task: dict[str, Any] | None = None,
+    search_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Dense multihop process signals for reward + logging."""
+    from multi_agent.search_state import is_entity_query, novel_token_fraction
+
+    queries = queries_from_tool_calls(tool_calls)
+    texts = retrieval_texts_from_tool_calls(tool_calls)
+    docids = docids_from_tool_calls(tool_calls)
+    gdocs = gold_doc_ids_from_task(task)
+
+    retrieval_hit = 1.0 if gold_in_retrieval_text(gold, texts) else 0.0
+    gold_doc_hit = 1.0 if (gdocs and (gdocs & docids)) else 0.0
+
+    entity_flags = [is_entity_query(q, question) for q in queries]
+    novel_fracs = [novel_token_fraction(q, question) for q in queries]
+    entity_query_frac = (
+        float(sum(entity_flags)) / len(entity_flags) if entity_flags else 0.0
+    )
+    novel_query_frac = (
+        float(sum(novel_fracs)) / len(novel_fracs) if novel_fracs else 0.0
+    )
+
+    # hop: at least one non-entity then a later entity query
+    hop = 0.0
+    if len(entity_flags) >= 2:
+        seen_explore = False
+        for flag in entity_flags:
+            if not flag:
+                seen_explore = True
+            elif seen_explore and flag:
+                hop = 1.0
+                break
+
+    hyps = list((search_state or {}).get("hypotheses") or [])
+    return {
+        "retrieval_hit": retrieval_hit,
+        "gold_doc_hit": gold_doc_hit,
+        "entity_query_frac": entity_query_frac,
+        "hop_occurred": hop,
+        "novel_query_frac": novel_query_frac,
+        "n_hypotheses": len(hyps),
+        "n_queries": len(queries),
+        "n_unique_docids": len(docids),
+        "queries": queries[:12],
+        "hypotheses": hyps[:5],
+        "retrieved_gold_docids": sorted(gdocs & docids)[:8],
+    }
+
+
+def compute_step_progress(
+    *,
+    question: str,
+    gold: str,
+    tool_calls: list[dict[str, Any]],
+    task: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Per-search incremental progress vs cumulative state.
+
+    r_t = 1.0*gold_doc_new + 0.5*gold_ans_new + 0.3*true_hop_advance
+    where true_hop_advance only fires when a gold_*_new also fires.
+    """
+    from multi_agent.search_state import is_entity_query
+
+    gdocs = gold_doc_ids_from_task(task)
+    seen_docs: set[str] = set()
+    gold_ans_seen = False
+    seen_explore = False
+    steps: list[dict[str, Any]] = []
+    search_i = -1
+
+    for tc in tool_calls or []:
+        if (tc.get("name") or "") != "search":
+            continue
+        search_i += 1
+        q = str(
+            (tc.get("args") or {}).get("query")
+            or (tc.get("metadata") or {}).get("query")
+            or ""
+        )
+        step_docids: set[str] = set()
+        texts: list[str] = []
+        summary = tc.get("result_summary")
+        if summary:
+            texts.append(str(summary))
+        for row in (tc.get("metadata") or {}).get("results") or []:
+            if not isinstance(row, dict):
+                continue
+            if row.get("docid") is not None:
+                step_docids.add(str(row["docid"]))
+            snip = row.get("snippet") or row.get("text") or ""
+            title = row.get("title") or ""
+            if title or snip:
+                texts.append(f"{title}\n{snip}")
+
+        new_gold_docs = (step_docids & gdocs) - seen_docs if gdocs else set()
+        gold_doc_new = 1.0 if new_gold_docs else 0.0
+        ans_in_step = gold_in_retrieval_text(gold, texts)
+        gold_ans_new = 1.0 if (ans_in_step and not gold_ans_seen) else 0.0
+
+        ent = bool(q) and is_entity_query(q, question)
+        hop_point = bool(seen_explore and ent)
+        true_hop_advance = (
+            1.0 if (hop_point and (gold_doc_new >= 0.5 or gold_ans_new >= 0.5)) else 0.0
+        )
+        if not ent:
+            seen_explore = True
+
+        r_t = (
+            1.0 * gold_doc_new
+            + 0.5 * gold_ans_new
+            + 0.3 * true_hop_advance
+        )
+        steps.append(
+            {
+                "step_index": search_i,
+                "query": q[:200],
+                "gold_doc_new": gold_doc_new,
+                "gold_ans_new": gold_ans_new,
+                "true_hop_advance": true_hop_advance,
+                "r_t": float(r_t),
+                "new_gold_docids": sorted(new_gold_docs)[:8],
+            }
+        )
+        seen_docs |= step_docids
+        if ans_in_step:
+            gold_ans_seen = True
+
+    episode_progress = float(sum(float(s["r_t"]) for s in steps))
+    any_gold_doc_new = any(float(s["gold_doc_new"]) >= 0.5 for s in steps)
+    return {
+        "steps": steps,
+        "episode_progress": episode_progress,
+        "n_search_steps": len(steps),
+        "any_gold_doc_new": float(1.0 if any_gold_doc_new else 0.0),
+        "frac_steps_with_progress": (
+            float(sum(1 for s in steps if float(s["r_t"]) > 0.0)) / len(steps)
+            if steps
+            else 0.0
+        ),
+        "step_rewards": [float(s["r_t"]) for s in steps],
+    }
 
 
 def compute_episode_reward(
@@ -23,23 +261,66 @@ def compute_episode_reward(
     spawn_count: int = 0,
     lambda_cost: float = 0.05,
     cost_norm: float = 10.0,
+    retrieval_hit: float = 0.0,
+    alpha_retrieval: float = 0.0,
+    gold_doc_hit: float = 0.0,
+    alpha_gold_doc: float = 0.0,
+    entity_query_frac: float = 0.0,
+    alpha_entity_query: float = 0.0,
+    hop_occurred: float = 0.0,
+    alpha_hop: float = 0.0,
+    novel_query_frac: float = 0.0,
+    alpha_novel_query: float = 0.0,
+    alpha_answer: float = 1.0,
+    step_progress_sum: float = 0.0,
+    alpha_step_progress: float = 0.0,
+    n_hypotheses: int = 0,
+    extras: dict[str, Any] | None = None,
 ) -> RewardBreakdown:
-    """R = answer_score - lambda_cost * cost.
+    """R = alpha_answer*ans + process terms - lambda * cost.
 
-    cost = (n_search + n_get_document) / cost_norm
-    spawn_count is recorded but not used in cost for Phase-3 simplicity
-    (search/browse already capture tool spend).
+    process terms (all in [0,1] except n_hypotheses which is not rewarded directly):
+      alpha_retrieval * retrieval_hit
+      alpha_gold_doc * gold_doc_hit
+      alpha_entity_query * entity_query_frac
+      alpha_hop * hop_occurred
+      alpha_novel_query * novel_query_frac
+      alpha_step_progress * step_progress_sum   (sum of per-search r_t)
     """
     raw_tools = float(n_search + n_get_document)
     cost = raw_tools / max(cost_norm, 1e-6)
-    reward = float(answer_score) - float(lambda_cost) * cost
+    r_hit = 1.0 if float(retrieval_hit) >= 0.5 else 0.0
+    g_hit = 1.0 if float(gold_doc_hit) >= 0.5 else 0.0
+    hop = 1.0 if float(hop_occurred) >= 0.5 else 0.0
+    ent = max(0.0, min(1.0, float(entity_query_frac)))
+    nov = max(0.0, min(1.0, float(novel_query_frac)))
+    prog = max(0.0, float(step_progress_sum))
+    reward = (
+        float(alpha_answer) * float(answer_score)
+        + float(alpha_retrieval) * r_hit
+        + float(alpha_gold_doc) * g_hit
+        + float(alpha_entity_query) * ent
+        + float(alpha_hop) * hop
+        + float(alpha_novel_query) * nov
+        + float(alpha_step_progress) * prog
+        - float(lambda_cost) * cost
+    )
+    ex = dict(extras or {})
+    ex["step_progress_sum"] = prog
     return RewardBreakdown(
         answer_score=float(answer_score),
         cost=cost,
-        reward=reward,
+        reward=float(reward),
         n_search=int(n_search),
         n_get_document=int(n_get_document),
         spawn_count=int(spawn_count),
+        retrieval_hit=r_hit,
+        gold_doc_hit=g_hit,
+        entity_query_frac=ent,
+        hop_occurred=hop,
+        novel_query_frac=nov,
+        n_hypotheses=int(n_hypotheses),
+        extras=ex,
     )
 
 
