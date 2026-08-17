@@ -10,6 +10,9 @@ Task → Main (ANSWER | SPAWN) → Sub (search / browse / report) → Main answe
 
 Default model: **Qwen/Qwen3.5-9B** + LoRA.
 
+**实验结论与推荐权重：** 见 [`docs/EXPERIMENT_SUMMARY.md`](docs/EXPERIMENT_SUMMARY.md)。  
+生产锚点（官方对齐 snip512 + Exact Match）：`checkpoints/bc_main` + `bc_sub_golddoc`（或 `bc_sub_multihop`）→ holdout **12/166 ≈ 7.2%**。
+
 ---
 
 ## Setup

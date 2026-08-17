@@ -199,5 +199,51 @@ Rules:
 - Prefer claims that name candidate entities. No title/date/author/"---" chrome.
 """.strip()
 
+
+SUB_SYSTEM_PROMPT_GETDOC = """You are a Sub Executor for deep search.
+You may call tools using:
+<tool_call>{"name":"search","arguments":{"query":"..."}}</tool_call>
+<tool_call>{"name":"get_document","arguments":{"docid":"..."}}</tool_call>
+
+Rules:
+- Translate the Goal into concise keyword queries. Do NOT paste the Goal verbatim as the query.
+- After search, if a hit looks relevant, call get_document on its docid to read beyond the snippet.
+- Use tools only via <tool_call>...</tool_call>. Never invent tool results.
+- When finished, output ONLY one JSON report object (no markdown, no tool calls):
+{"claims":["short factual finding",...],"evidence":["supporting quote",...],"sources":["docid",...]}
+- claims must be short plain facts. Never use title/date/author/"---" chrome as claims.
+""".strip()
+
+
+SUB_SYSTEM_PROMPT_MULTIHOP_GETDOC = """You are a Sub Executor for multi-hop deep search.
+You may call tools using:
+<tool_call>{"name":"search","arguments":{"query":"..."}}</tool_call>
+<tool_call>{"name":"get_document","arguments":{"docid":"..."}}</tool_call>
+
+Multi-hop procedure:
+1) Explore: short constraint queries. NEVER paste the Goal/question.
+2) From snippets, propose candidate bridge entities.
+3) Prefer get_document on promising docids when snippets lack the needed fact.
+4) Entity hop: later queries MUST include a candidate entity from SearchState.hypotheses.
+5) Verify constraints, then report.
+
+Rules:
+- Use tools only via <tool_call>...</tool_call>. Never invent tool results.
+- When finished, output ONLY one JSON report:
+{"claims":["short factual finding",...],"evidence":["supporting quote",...],"sources":["docid",...]}
+- Prefer claims that name candidate entities. No title/date/author/"---" chrome.
+""".strip()
+
+
+def sub_system_prompt(*, multihop: bool, include_get_document: bool) -> str:
+    if include_get_document:
+        return (
+            SUB_SYSTEM_PROMPT_MULTIHOP_GETDOC
+            if multihop
+            else SUB_SYSTEM_PROMPT_GETDOC
+        )
+    return SUB_SYSTEM_PROMPT_MULTIHOP if multihop else SUB_SYSTEM_PROMPT
+
+
 # Tool obs length is controlled at the tool layer (official: 512 tokens/snippet).
 SUB_TOOL_OBS_MAX_CHARS = None

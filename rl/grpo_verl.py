@@ -56,13 +56,23 @@ def _prepare_episode_tokens(
     max_seq_len: int,
     max_response_len: int,
 ) -> dict[str, Any]:
-    """Truncate response/prompt; prefer keeping spans with r_t>0 when cutting."""
+    """Truncate response/prompt; prefer keeping spans with r_t>0 when cutting.
+
+    Idempotent: if ``_grpo_tokens_prepared`` is set, return ``ep`` unchanged so
+    attach_behavior_logprobs + grpo_update do not double-truncate / wipe stats.
+    """
+    if ep.get("_grpo_tokens_prepared"):
+        return ep
+
     prompt_ids = list(ep.get("prompt_ids") or [])
     ids = list(ep.get("response_ids") or [])
     mask = list(ep.get("response_mask") or [1] * len(ids))
     if len(mask) < len(ids):
         mask = mask + [1] * (len(ids) - len(mask))
     mask = mask[: len(ids)]
+
+    orig_prompt_len = len(prompt_ids)
+    orig_resp_len = len(ids)
 
     spans_raw = list(ep.get("search_spans") or [])
     step_rewards = list(ep.get("step_rewards") or [])
@@ -79,7 +89,9 @@ def _prepare_episode_tokens(
         )
 
     offset = 0
+    trunc_resp = 0.0
     if len(ids) > max_response_len:
+        trunc_resp = 1.0
         pos_starts = [
             s["start"] for s in spans if s["r_t"] > 0 and s["end"] > s["start"]
         ]
@@ -94,8 +106,12 @@ def _prepare_episode_tokens(
         spans = _shift_spans(spans, offset, len(ids))
         step_rewards = [float(s["r_t"]) for s in spans]
 
+    prompt_before = len(prompt_ids)
+    resp_before_pair = len(ids)
     pre_pair_len = len(ids)
     prompt_ids, ids = _truncate_pair(prompt_ids, ids, max_seq_len)
+    trunc_prompt = 1.0 if len(prompt_ids) < prompt_before else 0.0
+    trunc_seq_resp = 1.0 if len(ids) < resp_before_pair else 0.0
     if len(ids) < pre_pair_len:
         # Response was right-truncated to a tail (prompt+response still too long).
         tail_off = pre_pair_len - len(ids)
@@ -105,6 +121,9 @@ def _prepare_episode_tokens(
     else:
         mask = mask[: len(ids)]
 
+    trunc_seq = 1.0 if (trunc_prompt >= 0.5 or trunc_seq_resp >= 0.5) else 0.0
+    trunc_any = 1.0 if (trunc_resp >= 0.5 or trunc_seq >= 0.5) else 0.0
+
     return {
         **ep,
         "prompt_ids": prompt_ids,
@@ -113,6 +132,16 @@ def _prepare_episode_tokens(
         "search_spans": spans,
         "step_rewards": step_rewards,
         "trunc_offset": float(offset),
+        "trunc_resp": trunc_resp,
+        "trunc_prompt": trunc_prompt,
+        "trunc_seq_resp": trunc_seq_resp,
+        "trunc_seq": trunc_seq,
+        "trunc_any": trunc_any,
+        "orig_prompt_len": float(orig_prompt_len),
+        "orig_resp_len": float(orig_resp_len),
+        "final_prompt_len": float(len(prompt_ids)),
+        "final_resp_len": float(len(ids)),
+        "_grpo_tokens_prepared": True,
     }
 
 
@@ -264,6 +293,12 @@ def grpo_update(
     prepared: list[dict[str, Any]] = []
     n_with_old = 0
     n_span_localized = 0
+    n_trunc_resp = 0
+    n_trunc_seq = 0
+    n_trunc_prompt = 0
+    n_trunc_any = 0
+    orig_prompt_lens: list[float] = []
+    orig_resp_lens: list[float] = []
     for ep in episodes:
         row = _prepare_episode_tokens(
             ep, max_seq_len=max_seq_len, max_response_len=max_response_len
@@ -275,6 +310,16 @@ def grpo_update(
             n_with_old += 1
         row["old_logprobs"] = aligned_old
         row["response_mask"] = mask[: len(ids)]
+        if float(row.get("trunc_resp") or 0) >= 0.5:
+            n_trunc_resp += 1
+        if float(row.get("trunc_seq") or 0) >= 0.5:
+            n_trunc_seq += 1
+        if float(row.get("trunc_prompt") or 0) >= 0.5:
+            n_trunc_prompt += 1
+        if float(row.get("trunc_any") or 0) >= 0.5:
+            n_trunc_any += 1
+        orig_prompt_lens.append(float(row.get("orig_prompt_len") or 0))
+        orig_resp_lens.append(float(row.get("orig_resp_len") or 0))
         prepared.append(row)
 
     max_len = max((len(e.get("response_ids") or []) for e in prepared), default=1)
@@ -474,7 +519,18 @@ def grpo_update(
         "frac_with_old_logprobs": float(n_with_old) / float(max(1, bs)),
         "n": float(bs),
         "max_seq_len": float(max_seq_len),
+        "max_response_len": float(max_response_len),
         "microbatch_size": float(mb),
         "broadcast_outcome_advantage": float(1.0 if broadcast_outcome_advantage else 0.0),
         "frac_span_localized": float(n_span_localized) / float(max(1, bs)),
+        "frac_trunc_resp": float(n_trunc_resp) / float(max(1, bs)),
+        "frac_trunc_seq": float(n_trunc_seq) / float(max(1, bs)),
+        "frac_trunc_prompt": float(n_trunc_prompt) / float(max(1, bs)),
+        "frac_trunc_any": float(n_trunc_any) / float(max(1, bs)),
+        "mean_orig_prompt_len": float(np.mean(orig_prompt_lens))
+        if orig_prompt_lens
+        else 0.0,
+        "mean_orig_resp_len": float(np.mean(orig_resp_lens)) if orig_resp_lens else 0.0,
+        "max_orig_prompt_len": float(max(orig_prompt_lens)) if orig_prompt_lens else 0.0,
+        "max_orig_resp_len": float(max(orig_resp_lens)) if orig_resp_lens else 0.0,
     }

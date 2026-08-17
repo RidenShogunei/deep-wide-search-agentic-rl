@@ -1,0 +1,84 @@
+# Main-only GRPO full: fixed gold reports, freeze Sub, pure EM, long windows.
+# Diagnostic: can Main learn EM when evidence is fixed and sufficient?
+exp: main_only
+model_path: /home/jinxu/.cache/huggingface/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a
+model_name_or_path: Qwen/Qwen3.5-9B
+lora_rank: 8
+lora_alpha: 16
+bf16: true
+device: cuda:4
+learning_rate: 1.0e-5
+seed: 0
+
+main_adapter: checkpoints/bc_main
+sub_adapter: checkpoints/bc_sub_golddoc
+main_ckpt_dir: checkpoints/rl_main_only_em_full
+sub_ckpt_dir: checkpoints/rl_sub_main_only_em_full_frozen
+main_ckpt_best_dir: checkpoints/rl_main_only_em_full_best
+sub_ckpt_best_dir: checkpoints/rl_sub_main_only_em_full_frozen_best
+ckpt_save_every: 1
+ckpt_keep_best: true
+ckpt_best_metric: answer_accuracy
+
+index_path: indexes/bm25
+browsecomp_plus_root: third_party/BrowseComp-Plus
+decrypted_jsonl: data/browsecomp_plus_decrypted.jsonl
+split_ids: data/bc/split_ids.json
+use_train_split: true
+fixed_reports_path: data/bc/fixed_main_reports.jsonl
+top_k: 5
+snippet_max_tokens: 512
+include_get_document: false
+evaluator_mode: exact_match
+
+trajectory_dir: trajectories/rl_main_only_em_full
+outputs_dir: outputs/rl_main_only_em_full
+save_full_trajectories: false
+
+max_main_rounds: 1
+initial_budget: 2
+sub_max_turns: 1
+max_jobs_per_spawn: 1
+main_max_new_tokens: 256
+sub_max_new_tokens: 64
+multihop_search: false
+enforce_query_guards: false
+protocol_guard: false
+temperature: 0.8
+
+epochs: 6
+tasks_per_step: 8
+group_size: 4
+eval_n: 32
+grpo_passes: 2
+lambda_cost: 0.0
+cost_norm: 1.0
+
+alpha_retrieval: 0.0
+alpha_gold_doc: 0.0
+alpha_entity_query: 0.0
+alpha_hop: 0.0
+alpha_novel_query: 0.0
+alpha_step_progress: 0.0
+alpha_answer: 1.0
+ans_scale_without_gold_doc: 1.0
+
+main_reward:
+  alpha_step_progress: 0.0
+  alpha_answer: 1.0
+  alpha_gold_doc: 0.0
+  alpha_retrieval: 0.0
+  alpha_entity_query: 0.0
+  alpha_hop: 0.0
+  alpha_novel_query: 0.0
+  ans_scale_without_gold_doc: 1.0
+
+early_stop_on_progress: false
+
+rollout_gpus: ["0", "1", "2", "3"]
+rollout_sync_dir: outputs/rl_main_only_em_full/rollout_sync_adapters
+
+rollout_backend: local_hf
+grpo_microbatch_size: 1
+grpo_max_seq_len: 8192
+grpo_max_response_len: 4096

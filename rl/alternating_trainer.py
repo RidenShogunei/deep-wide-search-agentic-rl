@@ -35,7 +35,7 @@ class AlternatingTrainer:
         self.main_group, self.sub_group, self.handle = build_worker_groups(
             mode=(
                 "alternating"
-                if self.mode in {"alternating", "sub_only"}
+                if self.mode in {"alternating", "sub_only", "main_only"}
                 else (self.mode if self.mode != "single" else "shared")
             ),
             model_path=model_path,
@@ -63,6 +63,9 @@ class AlternatingTrainer:
             k=int(cfg.get("top_k", 5)),
             snippet_max_tokens=int(cfg.get("snippet_max_tokens", 512)),
             include_get_document=bool(cfg.get("include_get_document", False)),
+            auto_append_documents=int(cfg.get("auto_append_documents", 0)),
+            doc_max_tokens=int(cfg.get("doc_max_tokens", 2048)),
+            passage_window=str(cfg.get("passage_window", "head")),
         )
         self.tools = tools
         self.evaluator = BrowseCompPlusEvaluator(
@@ -87,6 +90,46 @@ class AlternatingTrainer:
         self._single_runner = None
         if self.mode == "single":
             self._init_single_runner()
+        self._fixed_reports = self._load_fixed_reports()
+
+    def _load_fixed_reports(self) -> dict[str, list[dict[str, Any]]]:
+        """Optional query_id → fixed Sub reports for Main-only / fixed-evidence rollouts."""
+        path = self.cfg.get("fixed_reports_path")
+        if not path:
+            return {}
+        p = Path(str(path))
+        if not p.is_absolute():
+            p = self.root / p
+        if not p.exists():
+            print(f"[warn] fixed_reports_path missing: {p}")
+            return {}
+        out: dict[str, list[dict[str, Any]]] = {}
+        with p.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                qid = str(rec.get("query_id") or "")
+                reports = rec.get("reports") or []
+                if qid and reports:
+                    out[qid] = list(reports)
+        print(f"[fixed_reports] loaded {len(out)} query_ids from {p}")
+        return out
+
+    def _attach_fixed_reports(self, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not self._fixed_reports:
+            return list(tasks)
+        attached: list[dict[str, Any]] = []
+        for t in tasks:
+            qid = str(t.get("query_id") or "")
+            reps = self._fixed_reports.get(qid)
+            if not reps:
+                continue
+            row = dict(t)
+            row["fixed_reports"] = reps
+            attached.append(row)
+        return attached
 
     def _maybe_save(
         self, group: WorkerGroup, path: str | Path, *, epoch: int, force: bool = False
@@ -181,14 +224,29 @@ class AlternatingTrainer:
                 f"kl={m.get('approx_kl'):.6g} "
                 f"kl_post={m.get('approx_kl_post'):.6g} "
                 f"frac_old={m.get('frac_with_old_logprobs'):.2f} "
-                f"gn={m.get('grad_norm'):.4f}",
+                f"gn={m.get('grad_norm'):.4f} "
+                f"trunc_seq={m.get('frac_trunc_seq', 0):.2f} "
+                f"trunc_resp={m.get('frac_trunc_resp', 0):.2f} "
+                f"seq_cap={int(m.get('max_seq_len') or max_seq)} "
+                f"resp_cap={int(m.get('max_response_len') or max_resp)}",
                 flush=True,
             )
         metrics["grpo_passes"] = float(n_passes)
         return metrics
 
-    def _make_wrapper(self) -> MultiAgentSearchWrapper:
+    def _make_wrapper(self, reward_profile: str | None = None) -> MultiAgentSearchWrapper:
+        from rl.reward import resolve_reward_kwargs
+
         dual_handle = self.handle if isinstance(self.handle, DualLoRAModel) else object()
+        rw = resolve_reward_kwargs(self.cfg, profile=reward_profile)
+        if reward_profile:
+            print(
+                f"  [reward] profile={reward_profile} "
+                f"ans={rw['alpha_answer']} prog={rw['alpha_step_progress']} "
+                f"gdoc={rw['alpha_gold_doc']} "
+                f"ans_scale_no_gdoc={rw['ans_scale_without_gold_doc']}",
+                flush=True,
+            )
 
         wrapper = MultiAgentSearchWrapper(
             dual=dual_handle,
@@ -202,13 +260,14 @@ class AlternatingTrainer:
             policy_versions=self._policy_versions(),
             lambda_cost=self.lambda_cost,
             cost_norm=self.cost_norm,
-            alpha_retrieval=float(self.cfg.get("alpha_retrieval", 0.0)),
-            alpha_gold_doc=float(self.cfg.get("alpha_gold_doc", 0.0)),
-            alpha_entity_query=float(self.cfg.get("alpha_entity_query", 0.0)),
-            alpha_hop=float(self.cfg.get("alpha_hop", 0.0)),
-            alpha_novel_query=float(self.cfg.get("alpha_novel_query", 0.0)),
-            alpha_answer=float(self.cfg.get("alpha_answer", 1.0)),
-            alpha_step_progress=float(self.cfg.get("alpha_step_progress", 0.0)),
+            alpha_retrieval=rw["alpha_retrieval"],
+            alpha_gold_doc=rw["alpha_gold_doc"],
+            alpha_entity_query=rw["alpha_entity_query"],
+            alpha_hop=rw["alpha_hop"],
+            alpha_novel_query=rw["alpha_novel_query"],
+            alpha_answer=rw["alpha_answer"],
+            alpha_step_progress=rw["alpha_step_progress"],
+            ans_scale_without_gold_doc=rw["ans_scale_without_gold_doc"],
             generate_fn=self._make_generate_fn(),
             main_max_new_tokens=int(self.cfg.get("main_max_new_tokens", 512)),
             sub_max_new_tokens=int(self.cfg.get("sub_max_new_tokens", 1024)),
@@ -285,6 +344,7 @@ class AlternatingTrainer:
         *,
         freeze_main: bool = False,
         freeze_sub: bool = False,
+        reward_profile: str | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
         if freeze_main:
             self.main_group.freeze()
@@ -352,12 +412,23 @@ class AlternatingTrainer:
                     )
             return results, merge_role_batches(batches)
 
-        wrapper = self._make_wrapper()
+        wrapper = self._make_wrapper(reward_profile=reward_profile)
+        rollout_gpus = list(self.cfg.get("rollout_gpus") or [])
+        if rollout_gpus and self.mode != "single":
+            results, role_batch = self._collect_rollouts_parallel(
+                tasks,
+                freeze_main=freeze_main,
+                freeze_sub=freeze_sub,
+                reward_profile=reward_profile,
+            )
+            return results, role_batch
+
         for gi, task in enumerate(tasks):
             for k in range(self.group_size):
                 print(
                     f"  [rollout] mode={self.mode} task={task.get('query_id')} "
-                    f"group={gi} k={k} freeze_main={freeze_main} freeze_sub={freeze_sub}"
+                    f"group={gi} k={k} freeze_main={freeze_main} freeze_sub={freeze_sub} "
+                    f"profile={reward_profile}"
                 )
                 out = wrapper.run(task)
                 out["group_id"] = gi
@@ -369,6 +440,7 @@ class AlternatingTrainer:
                         "mode": self.mode,
                         "freeze_main": freeze_main,
                         "freeze_sub": freeze_sub,
+                        "reward_profile": reward_profile,
                         "query_id": out.get("query_id") or task.get("query_id"),
                         "group_id": gi,
                         "sample_k": k,
@@ -403,14 +475,148 @@ class AlternatingTrainer:
                 )
         return results, merge_role_batches(batches)
 
+    def _collect_rollouts_parallel(
+        self,
+        tasks: list[dict[str, Any]],
+        *,
+        freeze_main: bool,
+        freeze_sub: bool,
+        reward_profile: str | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+        """Multi-GPU inference rollouts; GRPO stays on the trainer device."""
+        import torch
+
+        from rl.parallel_rollout import parallel_collect_rollouts
+
+        rollout_gpus = [str(g) for g in (self.cfg.get("rollout_gpus") or [])]
+        sync_dir = Path(
+            self.cfg.get(
+                "rollout_sync_dir",
+                self.outputs_dir / "rollout_sync_adapters",
+            )
+        )
+        sync_dir.mkdir(parents=True, exist_ok=True)
+
+        # Sync latest Main+Sub adapters so alternating updates are visible to workers.
+        if isinstance(self.handle, DualLoRAModel):
+            self.handle.save_adapter("main", sync_dir)
+            self.handle.save_adapter("sub", sync_dir)
+            main_ad = sync_dir
+            sub_ad = sync_dir
+        else:
+            main_ad = Path(str(self.cfg.get("main_adapter") or "checkpoints/bc_main"))
+            sub_ad = Path(str(self.cfg.get("sub_adapter") or sync_dir))
+
+        model_path = str(self.cfg.get("model_path") or "")
+        if not model_path or not Path(model_path).exists():
+            model_path = str(self.cfg.get("model_name_or_path", "Qwen/Qwen3.5-9B"))
+
+        train_dev = str(self.cfg.get("device", "cuda:0"))
+        # Park training weights on train_device (must NOT overlap rollout_gpus).
+        # Falls back to CPU only if train_device collides with a rollout GPU.
+        train_idx = train_dev.split(":")[-1] if "cuda" in train_dev else None
+        collide = train_idx is not None and train_idx in set(rollout_gpus)
+        if collide:
+            print(
+                f"[parallel_rollout] WARN device={train_dev} overlaps rollout_gpus="
+                f"{rollout_gpus}; parking model on CPU for rollout",
+                flush=True,
+            )
+            if isinstance(self.handle, DualLoRAModel):
+                self.handle.model.cpu()
+                self.handle.device = torch.device("cpu")
+            elif hasattr(self.handle, "cpu"):
+                self.handle.cpu()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        else:
+            print(
+                f"[parallel_rollout] keep train model on {train_dev}; "
+                f"rollout_gpus={rollout_gpus}",
+                flush=True,
+            )
+
+        try:
+            results = parallel_collect_rollouts(
+                root=self.root,
+                cfg=self.cfg,
+                model_path=model_path,
+                main_adapter=main_ad,
+                sub_adapter=sub_ad,
+                tasks=tasks,
+                group_size=self.group_size,
+                rollout_gpus=rollout_gpus,
+                policy_versions=self._policy_versions(),
+                reward_profile=reward_profile,
+            )
+        finally:
+            # Ensure train model is on configured device for GRPO.
+            if isinstance(self.handle, DualLoRAModel):
+                self.handle.device = torch.device(
+                    train_dev if torch.cuda.is_available() else "cpu"
+                )
+                self.handle.model.to(self.handle.device)
+            elif hasattr(self.handle, "to"):
+                self.handle.to(train_dev)
+
+        batches: list[dict[str, list[dict[str, Any]]]] = []
+        for out in results:
+            gi = int(out.get("group_id") or 0)
+            k = int(out.get("sample_k") or 0)
+            batches.append(steps_to_role_episodes(out, group_id=gi))
+            self.process_logger.log_rollout(
+                {
+                    "phase": self._phase_tag,
+                    "mode": self.mode,
+                    "freeze_main": freeze_main,
+                    "freeze_sub": freeze_sub,
+                    "reward_profile": reward_profile,
+                    "parallel": True,
+                    "query_id": out.get("query_id"),
+                    "group_id": gi,
+                    "sample_k": k,
+                    "reward": out.get("reward"),
+                    "answer_score": out.get("answer_score"),
+                    "retrieval_hit": out.get("retrieval_hit"),
+                    "gold_doc_hit": out.get("gold_doc_hit"),
+                    "entity_query_frac": out.get("entity_query_frac"),
+                    "hop_occurred": out.get("hop_occurred"),
+                    "novel_query_frac": out.get("novel_query_frac"),
+                    "episode_progress": out.get("episode_progress"),
+                    "any_gold_doc_new": out.get("any_gold_doc_new"),
+                    "n_search": out.get("n_search"),
+                    "spawn_count": out.get("spawn_count"),
+                    "token_cost": out.get("token_cost"),
+                    "final_answer": (out.get("final_answer") or "")[:160],
+                    "process": out.get("process") or {},
+                    "step_progress": out.get("step_progress") or {},
+                    "error": out.get("error"),
+                    "policy_versions": self._policy_versions(),
+                }
+            )
+            print(
+                f"  [rollout] task={out.get('query_id')} group={gi} k={k} "
+                f"R={float(out.get('reward') or 0):.3f} "
+                f"prog={float(out.get('episode_progress') or 0):.2f} "
+                f"gnew={out.get('any_gold_doc_new', 0)} "
+                f"search={out.get('n_search')}",
+                flush=True,
+            )
+        return results, merge_role_batches(batches)
+
     def train_epoch(
         self, tasks: list[dict[str, Any]], epoch: int = 0
     ) -> dict[str, Any]:
         metrics: dict[str, Any] = {"epoch": epoch, "mode": self.mode}
-        n = min(self.tasks_per_step, len(tasks))
+        pool = self._attach_fixed_reports(tasks) if self._fixed_reports else list(tasks)
+        if self.mode == "main_only" and self._fixed_reports and not pool:
+            raise RuntimeError(
+                "main_only requires fixed_reports_path with matching train query_ids"
+            )
+        n = min(self.tasks_per_step, len(pool))
         # Sample a fresh mini-batch each epoch (naive on-policy GRPO)
         rng = random.Random(int(self.cfg.get("seed", 0)) + int(epoch) * 1009)
-        train_tasks = rng.sample(tasks, n) if len(tasks) >= n else list(tasks)
+        train_tasks = rng.sample(pool, n) if len(pool) >= n else list(pool)
 
         if self.mode == "single":
             results, role_batch = self.collect_rollouts(train_tasks)
@@ -453,7 +659,10 @@ class AlternatingTrainer:
             self._phase_tag = f"train_ep{epoch}_sub"
             self.main_group.freeze()
             results, role_batch = self.collect_rollouts(
-                train_tasks, freeze_main=True, freeze_sub=False
+                train_tasks,
+                freeze_main=True,
+                freeze_sub=False,
+                reward_profile="sub",
             )
             self.sub_group.unfreeze()
             m_sub = self._attach_and_grpo(
@@ -473,12 +682,53 @@ class AlternatingTrainer:
                 f"ckpt={metrics['sub_ckpt']}"
             )
 
-        else:  # alternating (paper method)
+        elif self.mode == "main_only":
+            # Freeze Sub forever; fixed reports on tasks; Main ANSWER-only GRPO.
+            print(f"[epoch {epoch}] Main-only: freeze sub → update main (fixed reports)")
+            self._phase_tag = f"train_ep{epoch}_main"
+            self.sub_group.freeze()
+            results, role_batch = self.collect_rollouts(
+                train_tasks,
+                freeze_main=False,
+                freeze_sub=True,
+                reward_profile="main",
+            )
+            self.main_group.unfreeze()
+            m_main = self._attach_and_grpo(
+                self.main_group, role_batch.get("main") or [], tag="main"
+            )
+            metrics["main_grpo"] = m_main
+            main_path = self._maybe_save(
+                self.main_group,
+                self.cfg.get("main_ckpt_dir", "checkpoints/rl_main"),
+                epoch=epoch,
+                force=(epoch == 0),
+            )
+            metrics["main_ckpt"] = str(main_path) if main_path else "skipped"
+            metrics["sub_grpo"] = {"skipped": 1.0, "reason": "main_only"}
+            metrics["sub_ckpt"] = "frozen"
+            metrics["process_train"] = _aggregate_process(results)
+            n_main = len(role_batch.get("main") or [])
+            print(
+                f"  main updated v={self.main_group.policy_version} "
+                f"ckpt={metrics['main_ckpt']} main_rows={n_main}"
+            )
+
+        else:  # alternating (paper method) + optional warm sub_only_epochs
+            sub_only_epochs = int(self.cfg.get("sub_only_epochs", 0) or 0)
+            do_main = epoch >= sub_only_epochs
+
             # Step 1: freeze main, rollout, update sub
-            print(f"[epoch {epoch}] Alternating step1: freeze main → update sub")
+            print(
+                f"[epoch {epoch}] Alternating step1: freeze main → update sub"
+                + ("" if do_main else " (sub_only warm)")
+            )
             self._phase_tag = f"train_ep{epoch}_sub"
             results_sub, role_batch_sub = self.collect_rollouts(
-                train_tasks, freeze_main=True, freeze_sub=False
+                train_tasks,
+                freeze_main=True,
+                freeze_sub=False,
+                reward_profile="sub",
             )
             self.sub_group.unfreeze()
             self.main_group.freeze()
@@ -495,38 +745,69 @@ class AlternatingTrainer:
             metrics["sub_ckpt"] = str(sub_path) if sub_path else "skipped"
             print(f"  sub updated v={self.sub_group.policy_version} ckpt={metrics['sub_ckpt']}")
 
-            # Step 2: freeze sub, fresh rollout, update main
-            print(f"[epoch {epoch}] Alternating step2: freeze sub → update main")
-            self._phase_tag = f"train_ep{epoch}_main"
-            results_main, role_batch_main = self.collect_rollouts(
-                train_tasks, freeze_main=False, freeze_sub=True
-            )
-            self.main_group.unfreeze()
-            self.sub_group.freeze()
-            m_main = self._attach_and_grpo(
-                self.main_group, role_batch_main.get("main") or [], tag="main"
-            )
-            metrics["main_grpo"] = m_main
-            main_path = self._maybe_save(
-                self.main_group,
-                self.cfg.get("main_ckpt_dir", "checkpoints/rl_main"),
-                epoch=epoch,
-                force=(epoch == 0),
-            )
-            metrics["main_ckpt"] = str(main_path) if main_path else "skipped"
-            print(f"  main updated v={self.main_group.policy_version} ckpt={metrics['main_ckpt']}")
-            results = results_main  # latest rollouts for logging
-            # aggregate process stats for this epoch's train rollouts
-            both = list(results_sub) + list(results_main)
-            metrics["process_train"] = _aggregate_process(both)
+            if do_main:
+                # Step 2: freeze sub, fresh rollout, update main
+                print(f"[epoch {epoch}] Alternating step2: freeze sub → update main")
+                self._phase_tag = f"train_ep{epoch}_main"
+                results_main, role_batch_main = self.collect_rollouts(
+                    train_tasks,
+                    freeze_main=False,
+                    freeze_sub=True,
+                    reward_profile="main",
+                )
+                self.main_group.unfreeze()
+                self.sub_group.freeze()
+                m_main = self._attach_and_grpo(
+                    self.main_group, role_batch_main.get("main") or [], tag="main"
+                )
+                metrics["main_grpo"] = m_main
+                main_path = self._maybe_save(
+                    self.main_group,
+                    self.cfg.get("main_ckpt_dir", "checkpoints/rl_main"),
+                    epoch=epoch,
+                    force=(epoch == 0),
+                )
+                metrics["main_ckpt"] = str(main_path) if main_path else "skipped"
+                print(
+                    f"  main updated v={self.main_group.policy_version} "
+                    f"ckpt={metrics['main_ckpt']}"
+                )
+                results = results_main
+                both = list(results_sub) + list(results_main)
+                metrics["process_train"] = _aggregate_process(both)
+            else:
+                metrics["main_grpo"] = {"skipped": 1.0, "reason": "sub_only_epochs"}
+                metrics["main_ckpt"] = "skipped_sub_only_warm"
+                results = results_sub
+                metrics["process_train"] = _aggregate_process(results_sub)
 
         metrics["last_rollout_n"] = len(results)
         metrics["policy_versions"] = self._policy_versions()
         return metrics
 
     def evaluate(self, tasks: list[dict[str, Any]], step: int = 0) -> dict[str, Any]:
-        # Prefer held-out eval tasks if provided via cfg.eval_tasks
-        eval_pool = list(self.cfg.get("eval_tasks") or []) or list(tasks)
+        # Prefer held-out eval tasks if provided via cfg.eval_tasks / eval_task_pool
+        eval_pool = list(getattr(self, "eval_task_pool", None) or []) or list(
+            self.cfg.get("eval_tasks") or []
+        ) or list(tasks)
+        if self._fixed_reports:
+            attached = self._attach_fixed_reports(eval_pool)
+            if len(attached) < self.eval_n:
+                # Expand from train pool so fixed-report eval has enough n.
+                extra = self._attach_fixed_reports(list(tasks))
+                seen = {str(t.get("query_id")) for t in attached}
+                for t in extra:
+                    qid = str(t.get("query_id") or "")
+                    if qid in seen:
+                        continue
+                    attached.append(t)
+                    seen.add(qid)
+                    if len(attached) >= self.eval_n:
+                        break
+            if attached:
+                eval_pool = attached
+            elif self.mode == "main_only":
+                print("[eval] warn: no fixed reports for eval_tasks; using raw tasks")
         eval_tasks = eval_pool[: self.eval_n]
         print(f"[eval] n={len(eval_tasks)} mode={self.mode}")
         # Eval uses one sample per task (no GRPO grouping)
@@ -534,8 +815,13 @@ class AlternatingTrainer:
         self.group_size = 1
         self._phase_tag = f"eval_ep{step}"
         try:
+            freeze_sub = self.mode == "main_only"
+            freeze_main = self.mode == "sub_only"
             results, _ = self.collect_rollouts(
-                eval_tasks, freeze_main=False, freeze_sub=False
+                eval_tasks,
+                freeze_main=freeze_main,
+                freeze_sub=freeze_sub,
+                reward_profile=("main" if self.mode == "main_only" else None),
             )
         finally:
             self.group_size = prev_gs
@@ -584,14 +870,32 @@ class AlternatingTrainer:
                     "sub_ckpt": m.get("sub_ckpt"),
                 }
             )
-            # Prefer progress for best-ckpt when step-progress RL is on.
-            score = frac_gnew if float(self.cfg.get("alpha_step_progress", 0.0)) > 0 else float(
-                ev.get("answer_accuracy") or 0.0
-            )
+            # Prefer answer accuracy when Main is trained; else progress if stepprog on.
+            has_main_reward = self.cfg.get("main_reward") is not None
+            use_progress_best = (
+                float(self.cfg.get("alpha_step_progress", 0.0) or 0.0) > 0
+                or (
+                    self.cfg.get("sub_reward") is not None
+                    and float(
+                        (self.cfg.get("sub_reward") or {}).get("alpha_step_progress", 0)
+                        or 0
+                    )
+                    > 0
+                )
+            ) and not has_main_reward
+            metric_name = str(self.cfg.get("ckpt_best_metric") or "").strip().lower()
+            if metric_name in {"answer", "acc", "answer_accuracy"}:
+                score = float(ev.get("answer_accuracy") or 0.0)
+            elif metric_name in {"progress", "gdoc", "frac_gnew"}:
+                score = frac_gnew
+            elif use_progress_best:
+                score = frac_gnew
+            else:
+                score = float(ev.get("answer_accuracy") or 0.0)
             if self.ckpt_keep_best and score >= self._best_eval_acc:
                 self._best_eval_acc = score
                 self._save_best_ckpts(ep, score)
-            if early_stop and float(self.cfg.get("alpha_step_progress", 0.0)) > 0:
+            if early_stop and use_progress_best:
                 if progress_ref is None:
                     progress_ref = max(mean_prog, frac_gnew)
                     print(

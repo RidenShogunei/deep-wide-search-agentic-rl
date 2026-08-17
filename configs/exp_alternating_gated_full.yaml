@@ -1,0 +1,95 @@
+# Gated alternating GRPO full — run only after smoke gate passes.
+# Hot-start: bc_main + bc_sub_golddoc (not stepprog_full).
+exp: alternating
+model_path: ""
+model_name_or_path: Qwen/Qwen3.5-9B
+lora_rank: 8
+lora_alpha: 16
+bf16: true
+device: cuda:4
+learning_rate: 1.0e-5
+seed: 0
+
+main_adapter: checkpoints/bc_main
+sub_adapter: checkpoints/bc_sub_golddoc
+main_ckpt_dir: checkpoints/rl_main_alt_gated_full
+sub_ckpt_dir: checkpoints/rl_sub_alt_gated_full
+main_ckpt_best_dir: checkpoints/rl_main_alt_gated_full_best
+sub_ckpt_best_dir: checkpoints/rl_sub_alt_gated_full_best
+ckpt_save_every: 1
+ckpt_keep_best: true
+ckpt_best_metric: answer_accuracy
+
+index_path: indexes/bm25
+browsecomp_plus_root: third_party/BrowseComp-Plus
+decrypted_jsonl: data/browsecomp_plus_decrypted.jsonl
+split_ids: data/bc/split_ids.json
+use_train_split: true
+top_k: 5
+snippet_max_tokens: 512
+include_get_document: false
+evaluator_mode: exact_match
+
+trajectory_dir: trajectories/rl_alt_gated_full
+outputs_dir: outputs/rl_alt_gated_full
+save_full_trajectories: false
+
+max_main_rounds: 3
+initial_budget: 12
+sub_max_turns: 6
+max_jobs_per_spawn: 2
+main_max_new_tokens: 512
+sub_max_new_tokens: 512
+multihop_search: true
+enforce_query_guards: true
+protocol_guard: false
+temperature: 0.8
+
+epochs: 6
+# Optional warm: first epoch Sub-only, then unfreeze Main
+sub_only_epochs: 1
+tasks_per_step: 6
+group_size: 4
+eval_n: 32
+grpo_passes: 2
+lambda_cost: 0.05
+cost_norm: 12.0
+
+alpha_retrieval: 0.0
+alpha_gold_doc: 0.0
+alpha_entity_query: 0.0
+alpha_hop: 0.0
+alpha_novel_query: 0.0
+alpha_step_progress: 0.0
+alpha_answer: 1.0
+ans_scale_without_gold_doc: 1.0
+
+sub_reward:
+  alpha_step_progress: 1.0
+  alpha_answer: 0.7
+  alpha_gold_doc: 0.0
+  alpha_retrieval: 0.0
+  alpha_entity_query: 0.0
+  alpha_hop: 0.0
+  alpha_novel_query: 0.0
+  ans_scale_without_gold_doc: 1.0
+
+main_reward:
+  alpha_step_progress: 0.0
+  alpha_answer: 1.0
+  alpha_gold_doc: 0.0
+  alpha_retrieval: 0.0
+  alpha_entity_query: 0.0
+  alpha_hop: 0.0
+  alpha_novel_query: 0.0
+  ans_scale_without_gold_doc: 0.2
+
+early_stop_on_progress: false
+
+rollout_gpus: ["0", "1", "2", "3"]
+rollout_sync_dir: outputs/rl_alt_gated_full/rollout_sync_adapters
+
+rollout_backend: local_hf
+grpo_microbatch_size: 1
+grpo_max_seq_len: 8192
+grpo_max_response_len: 4096

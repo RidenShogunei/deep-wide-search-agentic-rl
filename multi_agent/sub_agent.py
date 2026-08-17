@@ -10,10 +10,9 @@ from agent_loop.browsecomp_plus_loop import parse_tool_calls
 from envs.browsecomp_plus.tools import BrowseCompPlusTools
 
 from .schemas import (
-    SUB_SYSTEM_PROMPT,
-    SUB_SYSTEM_PROMPT_MULTIHOP,
     SubReport,
     parse_sub_report,
+    sub_system_prompt,
 )
 from .search_state import enforce_query_policy
 
@@ -106,6 +105,7 @@ class SubAgent:
         context = context or {}
         question = str(context.get("question") or "")
         ss = dict(search_state or context.get("search_state") or {})
+        allow_getdoc = "get_document" in self.tools.allowed_tool_names()
         if self.multihop:
             user = (
                 f"Goal: {goal}\n"
@@ -115,7 +115,8 @@ class SubAgent:
                 "Procedure: constraint queries → extract entities into hypotheses → "
                 "entity queries MUST include a hypothesis → JSON report."
             )
-            system = SUB_SYSTEM_PROMPT_MULTIHOP
+            if allow_getdoc:
+                user += " Use get_document on promising docids when snippets are incomplete."
         else:
             user = (
                 f"Goal: {goal}\n"
@@ -124,7 +125,11 @@ class SubAgent:
                 "Rewrite the Goal into keyword search queries (do not paste the Goal as the query). "
                 "Then output a JSON report with short factual claims (no title/date chrome)."
             )
-            system = SUB_SYSTEM_PROMPT
+            if allow_getdoc:
+                user += " You may call get_document after search."
+        system = sub_system_prompt(
+            multihop=self.multihop, include_get_document=allow_getdoc
+        )
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system},
             {"role": "user", "content": user},

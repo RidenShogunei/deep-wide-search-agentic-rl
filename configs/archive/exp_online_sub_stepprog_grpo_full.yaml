@@ -6,7 +6,7 @@ model_name_or_path: Qwen/Qwen3.5-9B
 lora_rank: 8
 lora_alpha: 16
 bf16: true
-device: cuda:0
+device: cuda:4
 learning_rate: 1.0e-5
 seed: 0
 
@@ -60,6 +60,10 @@ alpha_answer: 0.3
 
 early_stop_on_progress: true
 progress_early_stop_ratio: 0.8
+
+# Multi-GPU parallel rollouts on 0-3; train/GRPO parked on cuda:4 (no CPU bounce).
+rollout_gpus: ["0", "1", "2", "3"]
+rollout_sync_dir: outputs/rl_sub_stepprog_full/rollout_sync_adapters
 
 rollout_backend: local_hf
 grpo_microbatch_size: 1

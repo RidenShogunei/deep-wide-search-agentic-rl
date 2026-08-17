@@ -32,9 +32,10 @@ logs/
 .DS_Store
 *.swp
 
-# HuggingFace / cache
-.cache/
-**/blobs/
+# JVM crash dumps
+hs_err_pid*.log
+replay_pid*.log
+
 
 # BrowseComp-Plus bulky artifacts (code kept)
 third_party/BrowseComp-Plus/BrowseCompPlus_paper.pdf

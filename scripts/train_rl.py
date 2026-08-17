@@ -28,7 +28,14 @@ def main():
     )
     ap.add_argument(
         "--exp",
-        choices=["single", "shared", "independent", "alternating", "sub_only"],
+        choices=[
+            "single",
+            "shared",
+            "independent",
+            "alternating",
+            "sub_only",
+            "main_only",
+        ],
         default=None,
         help="Override exp mode from config",
     )
@@ -65,18 +72,23 @@ def main():
         train_tasks.sort(key=lambda t: str(t.get("query_id")))
         eval_tasks.sort(key=lambda t: str(t.get("query_id")))
         n_eval = int(cfg.get("eval_n", 4))
-        tasks = train_tasks  # trainer samples train tasks; eval uses prefix of holdout
-        cfg.eval_tasks = eval_tasks[:n_eval] if eval_tasks else train_tasks[:n_eval]
+        tasks = train_tasks  # trainer samples train tasks; eval uses holdout
+        # Keep full holdout pool for fixed-report eval; avoid OmegaConf resolving
+        # "${...}" inside gold doc strings by storing a plain list attribute later.
+        cfg.eval_tasks = []
         print(
             f"[train_rl] exp={cfg.exp} train_tasks={len(train_tasks)} "
-            f"eval_n={len(cfg.eval_tasks)} config={args.config}"
+            f"holdout_pool={len(eval_tasks)} eval_n={n_eval} config={args.config}"
         )
     else:
         n_need = max(int(cfg.get("tasks_per_step", 2)), int(cfg.get("eval_n", 4)))
         tasks = all_tasks[: max(n_need, 8)]
+        eval_tasks = tasks
         print(f"[train_rl] exp={cfg.exp} tasks={len(tasks)} config={args.config}")
 
     trainer = AlternatingTrainer(cfg)
+    # Plain Python list (not OmegaConf) so gold texts with "${" stay literal.
+    trainer.eval_task_pool = list(eval_tasks) if bool(cfg.get("use_train_split", False)) else list(tasks)
     summary = trainer.fit(tasks)
 
     mode = str(cfg.exp).lower()

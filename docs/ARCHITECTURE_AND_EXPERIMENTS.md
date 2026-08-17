@@ -605,7 +605,9 @@ python scripts/eval_holdout_multi_agent.py --config configs/multi_agent.yaml --r
 **已打通：** BrowseComp-Plus 环境、Main/Sub 协议与轨迹、DualLoRA BC、Alternating GRPO 调度与 checkpoint、holdout 评测脚本与产物；multihop SearchState / Sub SFT；gold-doc BC 与 online Sub GRPO 实验链。
 
 **Holdout 当前推荐：** `checkpoints/bc_main` + `checkpoints/bc_sub_multihop`（或 `bc_sub_golddoc`）→ **12/166 = 7.2%**。  
-Gold-doc / online GRPO 全貌见 [`EXP_SUB_GOLDDOC_SEARCH.md`](EXP_SUB_GOLDDOC_SEARCH.md)（空转 P2 与 v2_full 退步均不作推荐）。
+**系列实验收束总结：** 见 [`EXPERIMENT_SUMMARY.md`](EXPERIMENT_SUMMARY.md)。  
+Gold-doc / online GRPO / 接口消融 / 偏好训练全貌见 [`EXP_SUB_GOLDDOC_SEARCH.md`](EXP_SUB_GOLDDOC_SEARCH.md)。  
+失败配置归档于 `configs/archive/`。
 
 **主要瓶颈（按优先级）：**
 
@@ -636,6 +638,6 @@ Gold-doc / online GRPO 全貌见 [`EXP_SUB_GOLDDOC_SEARCH.md`](EXP_SUB_GOLDDOC_S
 - 仓库 README：`../README.md`  
 - 相关实现计划：`.cursor/plans/browsecomp-plus_verl_*.plan.md`、`main_sub_multiagent_*.plan.md`、`alternating_main_sub_rl_*.plan.md`
 - Multihop 过程奖励长跑（负结果）：[`EXP_ALTERNATING_MULTIHOP_LONG.md`](EXP_ALTERNATING_MULTIHOP_LONG.md)
-- Gold-doc BC / online Sub GRPO（含空转与 v2_full 退步）：[`EXP_SUB_GOLDDOC_SEARCH.md`](EXP_SUB_GOLDDOC_SEARCH.md)
+- Gold-doc BC / online Sub GRPO / stepprog holdout 与交替解冻 Main 提案：[`EXP_SUB_GOLDDOC_SEARCH.md`](EXP_SUB_GOLDDOC_SEARCH.md)
 - Filtered multihop Sub SFT：[`EXP_FILTERED_MULTIHOP_SUB_SFT.md`](EXP_FILTERED_MULTIHOP_SUB_SFT.md)
 - Offline Sub GRPO（负结果）：[`EXP_SUB_OFFLINE_GRPO.md`](EXP_SUB_OFFLINE_GRPO.md)

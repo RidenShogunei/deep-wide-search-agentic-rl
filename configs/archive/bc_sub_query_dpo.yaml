@@ -1,0 +1,16 @@
+# Sub search-query preference DPO (snippet_contains_answer; snip2048 protocol)
+model_path: /home/jinxu/.cache/huggingface/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a
+model_name_or_path: Qwen/Qwen3.5-9B
+data_path: data/bc/sub_query_pref.jsonl
+init_adapter: checkpoints/bc_sub_golddoc
+output_dir: checkpoints/bc_sub_query_dpo
+device: cuda:0
+bf16: true
+lora_rank: 8
+lora_alpha: 16
+max_length: 1536
+learning_rate: 5.0e-6
+epochs: 1
+grad_accum: 8
+beta: 0.1
+gradient_checkpointing: true

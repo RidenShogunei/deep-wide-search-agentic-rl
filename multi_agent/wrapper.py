@@ -37,6 +37,7 @@ class MultiAgentSearchWrapper:
         alpha_novel_query: float = 0.0,
         alpha_answer: float = 1.0,
         alpha_step_progress: float = 0.0,
+        ans_scale_without_gold_doc: float = 1.0,
         generate_fn=None,
         main_max_new_tokens: int = 512,
         sub_max_new_tokens: int = 1024,
@@ -63,6 +64,7 @@ class MultiAgentSearchWrapper:
         self.alpha_novel_query = float(alpha_novel_query)
         self.alpha_answer = float(alpha_answer)
         self.alpha_step_progress = float(alpha_step_progress)
+        self.ans_scale_without_gold_doc = float(ans_scale_without_gold_doc)
         self.multihop_search = bool(multihop_search)
         self.enforce_query_guards = bool(enforce_query_guards)
         compact = not bool(save_full_trajectories)
@@ -151,8 +153,14 @@ class MultiAgentSearchWrapper:
 
         episode_id = self.logger.new_episode()
         budget = int(self.initial_budget)
-        reports: list[dict[str, Any]] = []
-        state = {"phase": "init", "spawned": 0}
+        fixed_reports = task.get("fixed_reports")
+        use_fixed = bool(fixed_reports)
+        reports: list[dict[str, Any]] = list(fixed_reports) if use_fixed else []
+        state = (
+            {"phase": "after_spawn", "spawned": len(reports)}
+            if use_fixed
+            else {"phase": "init", "spawned": 0}
+        )
         search_state = empty_search_state(str(question))
         final_answer = ""
         saw_spawn = False
@@ -169,7 +177,9 @@ class MultiAgentSearchWrapper:
         retrieval_texts: list[str] = []
         all_tool_calls: list[dict[str, Any]] = []
 
-        for round_id in range(self.max_main_rounds):
+        # Fixed-report Main-only: one ANSWER step; never call Sub.
+        max_rounds = 1 if use_fixed else self.max_main_rounds
+        for round_id in range(max_rounds):
             obs = {
                 "question": question,
                 "state": state,
@@ -208,6 +218,11 @@ class MultiAgentSearchWrapper:
 
             if isinstance(action, ActionAnswer):
                 final_answer = action.answer
+                break
+
+            if use_fixed:
+                # SPAWN under fixed evidence is a failed answer (no Sub re-roll).
+                final_answer = ""
                 break
 
             if isinstance(action, ActionSpawn):
@@ -420,6 +435,7 @@ class MultiAgentSearchWrapper:
             alpha_answer=self.alpha_answer,
             step_progress_sum=float(step_prog.get("episode_progress") or 0.0),
             alpha_step_progress=self.alpha_step_progress,
+            ans_scale_without_gold_doc=self.ans_scale_without_gold_doc,
             n_hypotheses=int(proc["n_hypotheses"]),
             extras={"process": proc, "step_progress": step_prog},
         )

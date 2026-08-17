@@ -47,22 +47,33 @@ def gold_in_retrieval_text(gold: str, texts: Iterable[str]) -> bool:
 
 
 def retrieval_texts_from_tool_calls(tool_calls: list[dict[str, Any]]) -> list[str]:
-    """Collect search snippet / summary text from Sub tool_calls."""
+    """Collect search / get_document / auto-appended passage text from Sub tool_calls."""
     out: list[str] = []
     for tc in tool_calls or []:
-        if (tc.get("name") or "") != "search":
-            continue
+        name = tc.get("name") or ""
         summary = tc.get("result_summary")
-        if summary:
-            out.append(str(summary))
         meta = tc.get("metadata") or {}
-        for row in meta.get("results") or []:
-            if not isinstance(row, dict):
-                continue
-            snip = row.get("snippet") or row.get("text") or ""
-            title = row.get("title") or ""
-            if title or snip:
-                out.append(f"{title}\n{snip}")
+        if name == "search":
+            if summary:
+                out.append(str(summary))
+            for row in meta.get("results") or []:
+                if not isinstance(row, dict):
+                    continue
+                snip = row.get("snippet") or row.get("text") or ""
+                passage = row.get("passage") or ""
+                title = row.get("title") or ""
+                if title or snip:
+                    out.append(f"{title}\n{snip}")
+                if passage:
+                    out.append(str(passage))
+            for row in meta.get("auto_appended") or []:
+                if isinstance(row, dict) and row.get("passage"):
+                    out.append(str(row["passage"]))
+        elif name == "get_document":
+            if summary:
+                out.append(str(summary))
+            if meta.get("passage"):
+                out.append(str(meta["passage"]))
     return out
 
 
@@ -254,6 +265,66 @@ def compute_step_progress(
     }
 
 
+_REWARD_ALPHA_KEYS = (
+    "alpha_retrieval",
+    "alpha_gold_doc",
+    "alpha_entity_query",
+    "alpha_hop",
+    "alpha_novel_query",
+    "alpha_answer",
+    "alpha_step_progress",
+    "ans_scale_without_gold_doc",
+)
+
+
+def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
+    if cfg is None:
+        return default
+    if isinstance(cfg, dict):
+        return cfg.get(key, default)
+    try:
+        v = cfg.get(key, default)  # OmegaConf / SimpleNamespace-like
+        return default if v is None else v
+    except Exception:
+        return getattr(cfg, key, default)
+
+
+def resolve_reward_kwargs(
+    cfg: Any, profile: str | None = None
+) -> dict[str, float]:
+    """Top-level reward alphas, optionally overridden by sub_reward / main_reward.
+
+    profile:
+      - None / \"default\": top-level only (eval / logging)
+      - \"sub\": merge cfg.sub_reward
+      - \"main\": merge cfg.main_reward
+    """
+    out: dict[str, float] = {
+        "alpha_retrieval": float(_cfg_get(cfg, "alpha_retrieval", 0.0) or 0.0),
+        "alpha_gold_doc": float(_cfg_get(cfg, "alpha_gold_doc", 0.0) or 0.0),
+        "alpha_entity_query": float(_cfg_get(cfg, "alpha_entity_query", 0.0) or 0.0),
+        "alpha_hop": float(_cfg_get(cfg, "alpha_hop", 0.0) or 0.0),
+        "alpha_novel_query": float(_cfg_get(cfg, "alpha_novel_query", 0.0) or 0.0),
+        "alpha_answer": float(_cfg_get(cfg, "alpha_answer", 1.0) or 1.0),
+        "alpha_step_progress": float(_cfg_get(cfg, "alpha_step_progress", 0.0) or 0.0),
+        "ans_scale_without_gold_doc": float(
+            _cfg_get(cfg, "ans_scale_without_gold_doc", 1.0) or 1.0
+        ),
+    }
+    nested_key = None
+    if profile == "sub":
+        nested_key = "sub_reward"
+    elif profile == "main":
+        nested_key = "main_reward"
+    nested = _cfg_get(cfg, nested_key, None) if nested_key else None
+    if nested is not None:
+        for k in _REWARD_ALPHA_KEYS:
+            v = _cfg_get(nested, k, None)
+            if v is not None:
+                out[k] = float(v)
+    return out
+
+
 def compute_episode_reward(
     answer_score: float,
     n_search: int = 0,
@@ -274,10 +345,11 @@ def compute_episode_reward(
     alpha_answer: float = 1.0,
     step_progress_sum: float = 0.0,
     alpha_step_progress: float = 0.0,
+    ans_scale_without_gold_doc: float = 1.0,
     n_hypotheses: int = 0,
     extras: dict[str, Any] | None = None,
 ) -> RewardBreakdown:
-    """R = alpha_answer*ans + process terms - lambda * cost.
+    """R = alpha_answer*ans_eff + process terms - lambda * cost.
 
     process terms (all in [0,1] except n_hypotheses which is not rewarded directly):
       alpha_retrieval * retrieval_hit
@@ -286,6 +358,9 @@ def compute_episode_reward(
       alpha_hop * hop_occurred
       alpha_novel_query * novel_query_frac
       alpha_step_progress * step_progress_sum   (sum of per-search r_t)
+
+    If ans_scale_without_gold_doc < 1 and gold_doc_hit is false, answer_score is
+    scaled down before alpha_answer (Main gate: less credit for guessing without evidence).
     """
     raw_tools = float(n_search + n_get_document)
     cost = raw_tools / max(cost_norm, 1e-6)
@@ -295,8 +370,12 @@ def compute_episode_reward(
     ent = max(0.0, min(1.0, float(entity_query_frac)))
     nov = max(0.0, min(1.0, float(novel_query_frac)))
     prog = max(0.0, float(step_progress_sum))
+    scale = float(ans_scale_without_gold_doc)
+    ans_eff = float(answer_score)
+    if scale < 1.0 - 1e-12 and g_hit < 0.5:
+        ans_eff = ans_eff * max(0.0, scale)
     reward = (
-        float(alpha_answer) * float(answer_score)
+        float(alpha_answer) * ans_eff
         + float(alpha_retrieval) * r_hit
         + float(alpha_gold_doc) * g_hit
         + float(alpha_entity_query) * ent
@@ -307,6 +386,8 @@ def compute_episode_reward(
     )
     ex = dict(extras or {})
     ex["step_progress_sum"] = prog
+    ex["effective_answer_score"] = ans_eff
+    ex["ans_scale_without_gold_doc"] = scale
     return RewardBreakdown(
         answer_score=float(answer_score),
         cost=cost,

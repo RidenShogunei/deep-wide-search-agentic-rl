@@ -86,12 +86,44 @@ def main():
         help="Optional JSON list of query_ids to skip (in addition to --resume)",
     )
     ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument(
+        "--fixed-reports",
+        type=Path,
+        default=None,
+        help="JSONL of {query_id, reports}; inject as task['fixed_reports'] (ANSWER-only)",
+    )
+    ap.add_argument(
+        "--reports-out",
+        type=Path,
+        default=None,
+        help="Optional JSONL to dump live episode reports for replay ANSWER-only",
+    )
+    ap.add_argument(
+        "--tag",
+        type=str,
+        default="",
+        help="Optional tag written into each result row / summary",
+    )
     args = ap.parse_args()
 
     cfg = yaml.safe_load(args.config.read_text())
     dec = ROOT / cfg["decrypted_jsonl"]
     split = load_or_create_split(dec, args.split)
     holdout = set(split["holdout_ids"])
+
+    fixed_map: dict[str, list] = {}
+    if args.fixed_reports is not None:
+        with args.fixed_reports.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                qid = str(rec.get("query_id") or "")
+                reps = rec.get("reports") or []
+                if qid and reps:
+                    fixed_map[qid] = list(reps)
+        print(f"[eval] fixed_reports loaded={len(fixed_map)} from {args.fixed_reports}")
 
     all_tasks = load_decrypted_jsonl(dec)
     tasks = [t for t in all_tasks if str(t.get("query_id")) in holdout]
@@ -107,6 +139,11 @@ def main():
     if args.ids_file is not None:
         want = {str(x) for x in json.loads(args.ids_file.read_text())}
         tasks = [t for t in tasks if str(t.get("query_id")) in want]
+    if fixed_map:
+        # Only evaluate ids that have fixed reports (paired fixed-evidence arm).
+        before = len(tasks)
+        tasks = [t for t in tasks if str(t.get("query_id")) in fixed_map]
+        print(f"[eval] fixed_reports filter: {before} → {len(tasks)}")
     if args.limit > 0:
         tasks = tasks[: args.limit]
     if args.shard:
@@ -147,6 +184,16 @@ def main():
         k=int(cfg.get("top_k", 5)),
         snippet_max_tokens=int(cfg.get("snippet_max_tokens", 512)),
         include_get_document=bool(cfg.get("include_get_document", False)),
+        auto_append_documents=int(cfg.get("auto_append_documents", 0)),
+        doc_max_tokens=int(cfg.get("doc_max_tokens", 2048)),
+        passage_window=str(cfg.get("passage_window", "head")),
+    )
+    print(
+        f"[eval] tools snippet={cfg.get('snippet_max_tokens', 512)} "
+        f"get_document={bool(cfg.get('include_get_document', False))} "
+        f"auto_append={int(cfg.get('auto_append_documents', 0))} "
+        f"doc_max_tokens={int(cfg.get('doc_max_tokens', 2048))} "
+        f"passage_window={cfg.get('passage_window', 'head')}"
     )
 
     dual = DualLoRAModel(
@@ -192,6 +239,10 @@ def main():
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     mode = "a" if args.resume else "w"
+    if args.reports_out is not None:
+        args.reports_out.parent.mkdir(parents=True, exist_ok=True)
+        if not args.resume or not args.reports_out.exists():
+            args.reports_out.write_text("", encoding="utf-8")
 
     n_ok = n_err = n_correct = 0
     sum_reward = 0.0
@@ -207,10 +258,14 @@ def main():
                     "question": task.get("question") or task.get("query"),
                     "answer": task.get("answer") or task.get("gold_answer"),
                 }
+                if fixed_map:
+                    row["fixed_reports"] = fixed_map[qid]
                 result = wrapper.run(row)
                 correct = float(result.get("answer_score") or 0.0) >= 0.5
+                reports = result.get("reports") or []
                 rec = {
                     "query_id": qid,
+                    "tag": args.tag or None,
                     "correct": correct,
                     "answer_score": result.get("answer_score"),
                     "reward": result.get("reward"),
@@ -220,14 +275,33 @@ def main():
                     "saw_spawn": result.get("saw_spawn"),
                     "saw_sub_search": result.get("saw_sub_search"),
                     "saw_sub_report": result.get("saw_sub_report"),
-                    "n_reports": result.get("n_reports"),
+                    "n_reports": len(reports) if reports else result.get("n_reports"),
                     "n_search": result.get("n_search"),
                     "n_get_document": result.get("n_get_document"),
                     "spawn_count": result.get("spawn_count"),
+                    "gold_doc_hit": result.get("gold_doc_hit"),
+                    "fixed_reports": bool(fixed_map),
                     "trajectory_path": result.get("trajectory_path"),
                     "seconds": round(time.time() - t_ep, 2),
                     "error": None,
                 }
+                if args.reports_out is not None and reports:
+                    with args.reports_out.open("a", encoding="utf-8") as rf:
+                        rf.write(
+                            json.dumps(
+                                {
+                                    "query_id": qid,
+                                    "reports": reports,
+                                    "n_docs": len(reports),
+                                    "source": "live_eval",
+                                    "tag": args.tag or None,
+                                    "correct": correct,
+                                    "gold_doc_hit": result.get("gold_doc_hit"),
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        )
                 n_ok += 1
                 n_correct += int(correct)
                 sum_reward += float(result.get("reward") or 0.0)
@@ -297,6 +371,8 @@ def main():
         "main_adapter": str(main_ck),
         "sub_adapter": str(sub_ck),
         "protocol_guard": False,
+        "fixed_reports": str(args.fixed_reports) if args.fixed_reports else None,
+        "tag": args.tag or None,
         "temperature": args.temperature,
     }
     args.summary.parent.mkdir(parents=True, exist_ok=True)
