@@ -5,7 +5,8 @@
 > 评测：自定义 holdout **166** 题，默认 **Exact Match**（非官方 Qwen3-32B judge）  
 > 检索协议（官方对齐）：BM25 **top-5**、`snippet_max_tokens=512`、`get_document=false`
 
-详细过程见 `docs/EXP_SUB_GOLDDOC_SEARCH.md` 及同目录其它 `EXP_*.md`。失败配置已移至 `configs/archive/`。
+详细过程见 `docs/EXP_SUB_GOLDDOC_SEARCH.md` 及同目录其它 `EXP_*.md`。  
+**失败实验代码/配置不在 `main`：** 完整快照在分支 [`archive/failed-experiments`](https://github.com/RidenShogunei/deep-wide-search-agentic-rl/tree/archive/failed-experiments)（含原 `configs/archive/`、SPAWN/query DPO 构数与训练脚本等）。
 
 ---
 
@@ -70,11 +71,11 @@ gdoc GRPO 全系列、stepprog、offline GRPO、full_long、naive/ret/mh 中间�
 
 ---
 
-## 6. 代码清理约定
+## 6. 代码与分支约定
 
-- **保留**：检索工具扩展（snip/auto_append）、诊断脚本（oracle / iface / paired）、DPO 训练脚本（负面结果可复现）、gated / main-only 配置。  
-- **归档**：`configs/archive/` — 已证伪的 gdoc/stepprog/offline/full_long/naive 等 yaml。  
-- **勿再默认启用**：`configs/archive/` 内任何训练；query-DPO / gdoc-GRPO 权重。
+- **`main`**：生产链路 + 有效诊断（iface 消融、Main-only、oracle/paired、32B rejudge）。  
+- **`archive/failed-experiments`**：证伪实验的配置与训练/构数脚本（gdoc/stepprog/offline GRPO、SPAWN/query DPO 等），避免主分支堆积。  
+- **勿在 `main` 默认启用** 归档分支上的失败训练入口。
 
 ---
 

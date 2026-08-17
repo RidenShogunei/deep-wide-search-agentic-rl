@@ -2,7 +2,7 @@
 
 > 日期：2026-08-07 ~ 2026-08-17  
 > 状态：**系列实验收束**。官方对齐无显著可部署提升；瓶颈在检索证据链。总表见 [`EXPERIMENT_SUMMARY.md`](EXPERIMENT_SUMMARY.md)。  
-> 失败配置已移至 `configs/archive/`。
+> 失败实验代码见分支 `archive/failed-experiments`（不在 `main`）。
 
 ## 结果总表
 
@@ -23,7 +23,7 @@
 
 **推荐 adapters（生产/对比锚点）：** `checkpoints/bc_main` + **`bc_sub_multihop` 或 `bc_sub_golddoc`**。  
 候选可试：`rl_main_alt_gated_full` + `rl_sub_alt_gated_full`（holdout 13/166，略高但幅度小）。  
-**不要用：** archive 内 gdoc/stepprog/offline/query-DPO 及 **`rl_*_alt_gated_full_long`（4.2%）**。
+**不要用：** 归档分支上的 gdoc/stepprog/offline/query-DPO 及 **`rl_*_alt_gated_full_long`（4.2%）**。
 ---
 
 ## 动机

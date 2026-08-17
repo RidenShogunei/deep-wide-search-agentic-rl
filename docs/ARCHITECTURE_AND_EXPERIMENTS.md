@@ -607,7 +607,7 @@ python scripts/eval_holdout_multi_agent.py --config configs/multi_agent.yaml --r
 **Holdout 当前推荐：** `checkpoints/bc_main` + `checkpoints/bc_sub_multihop`（或 `bc_sub_golddoc`）→ **12/166 = 7.2%**。  
 **系列实验收束总结：** 见 [`EXPERIMENT_SUMMARY.md`](EXPERIMENT_SUMMARY.md)。  
 Gold-doc / online GRPO / 接口消融 / 偏好训练全貌见 [`EXP_SUB_GOLDDOC_SEARCH.md`](EXP_SUB_GOLDDOC_SEARCH.md)。  
-失败配置归档于 `configs/archive/`。
+失败实验代码在分支 **`archive/failed-experiments`**（不在 `main`）。
 
 **主要瓶颈（按优先级）：**
 
