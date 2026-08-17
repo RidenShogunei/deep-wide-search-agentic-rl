@@ -375,29 +375,10 @@ bash scripts/run_diag_oracle_subgoal.sh
 
 ### 7.1 Main SPAWN preference（冻结 ANSWER / 冻结 Sub）
 
+> 实现代码已不在 `main`，见分支 `archive/failed-experiments`。
+
 对每道 **train** 题：Main 采样 K 个 SPAWN → 冻结 `bc_sub_golddoc` 执行 → 以  
 `answer_in_snippets` / `answer_in_report` / `gold_doc_hit` 打分，构造 chosen/rejected。
-
-| 项 | 路径 |
-|----|------|
-| 指标 | `rl/spawn_pref_metrics.py` |
-| 构数 | `scripts/build_main_spawn_pref.py` / `scripts/run_build_main_spawn_pref.sh` |
-| 数据 | `data/bc/main_spawn_pref.jsonl` |
-| 训练 | `bc/train_main_spawn_dpo.py` + `configs/bc_main_spawn_dpo.yaml`（轻量 DPO，不依赖 TRL） |
-
-```bash
-# smoke
-LIMIT=8 GROUP_SIZE=4 bash scripts/run_build_main_spawn_pref.sh
-# full
-bash scripts/run_build_main_spawn_pref.sh
-CUDA_VISIBLE_DEVICES=0 python bc/train_main_spawn_dpo.py --config configs/bc_main_spawn_dpo.yaml
-```
-
-验收：偏好对数量；chosen 的 snip/report 命中率显著高于 rejected；SPAWN-DPO Main + 冻结 Sub holdout 相对 BC 的 gdoc / report-含答案 上升。
-
-**构数已完成（2026-08-16）：** train 664 题 → **239** 对偏好（`data/bc/main_spawn_pref.jsonl`）；chosen 含 snip≈49%、report≈31%。  
-**DPO 已完成：** `checkpoints/bc_main_spawn_dpo`（1 ep / 239 steps）。  
-**Holdout：** `bc_main_spawn_dpo` + 冻结 Sub = **12/166 = 7.2%**（gdoc≈0.313），与 BC 打平（gain/lose 各 1）；**未抬 EM**。SPAWN 偏好 alone 不够，需继续 Sub 检索/接口侧。
 
 ### 7.2 `gdoc=1 & snippet 无答案` 消融（已完成）
 
@@ -462,25 +443,9 @@ python scripts/analyze_iface_eval.py \
 
 ### 8.2 Sub query 偏好（`snippet_contains_answer`）
 
+> 实现代码已不在 `main`，见分支 `archive/failed-experiments`。
+
 **设定：** 固定 `snippet_max_tokens=2048`；冻结 `bc_main` 与既有 report 流程；同 SPAWN 子目标采样多条 **first-search query**；以返回 snippet 是否含答案构造偏好；DPO **只优化 search-query assistant 段**；验收 snip→report→EM 传递。
-
-| 项 | 路径 |
-|----|------|
-| 构数 | `scripts/build_sub_query_pref.py`（first tool_call only） |
-| 训练 | `bc/train_sub_query_dpo.py` + `configs/bc_sub_query_dpo.yaml` |
-| 权重 | `checkpoints/bc_sub_query_dpo` |
-| Holdout | `configs/eval_sub_query_dpo_holdout.yaml`（snip2048） |
-| 对比基线 | `outputs/eval_iface_snip2048_holdout.jsonl`（17/166） |
-| 传递分析 | `outputs/sub_query_dpo_transfer_summary.json` |
-
-```bash
-# 全流程（4 卡构数 → 训 → holdout）
-bash scripts/run_sub_query_dpo_pipeline.sh
-# smoke
-LIMIT=8 GROUP_SIZE=4 N_SHARDS=2 bash scripts/run_sub_query_dpo_pipeline.sh
-```
-
-**门控：** 相对 snip2048 基线，`frac_answer_in_snippets` 上升且 report/EM 同向或至少不掉。
 
 **Holdout（已完成，负面）：** 113 对 → DPO → snip2048 上 **13/166=7.8%**（基线 17/166）；snip +0.6pp，report↓，EM −4（+1/−5）。**不采用 `bc_sub_query_dpo`。**
 
