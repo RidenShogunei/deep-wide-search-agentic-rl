@@ -449,6 +449,29 @@ python scripts/analyze_iface_eval.py \
 
 **Holdout（已完成，负面）：** 113 对 → DPO → snip2048 上 **13/166=7.8%**（基线 17/166）；snip +0.6pp，report↓，EM −4（+1/−5）。**不采用 `bc_sub_query_dpo`。**
 
+### 8.2b 消融：冻结 query-DPO 检索，仅换 BC report
+
+**问题：** EM 从 snip2048 的 17 → query-DPO 的 13，是共享 LoRA 伤了 report，还是 query-DPO 检索证据本身更差？
+
+**做法：** 固定 `trajectories/eval_sub_query_dpo_holdout` 的 search tool 结果；用 `bc_sub_golddoc` 只重跑 `_gen_report`（prompt 左截断 3072 tok，贴近 BC 训练上下文）；Main `bc_main` **ANSWER-only**（`--fixed-reports`）。对照：同一 ANSWER-only 路径灌回 **原始 query-DPO reports**。
+
+```bash
+bash scripts/run_ablate_qdpo_search_bc_report.sh
+# 核心脚本：scripts/regen_reports_fixed_search.py
+# 汇总：outputs/ablate_qdpo_search_bc_report_compare.json
+```
+
+| 臂 | EM | 说明 |
+|----|-----|------|
+| snip2048 live（BC Sub） | **17/166 = 10.2%** | 协议外基线 |
+| query-DPO live | **13/166 = 7.8%** | 待解释的退步 |
+| query-DPO **原 report** → ANSWER-only | **14/166 = 8.4%** | 与 live 几乎打平（协议对照） |
+| query-DPO **search + BC report** → ANSWER-only | **3/166 = 1.8%** | 换回 BC report **未恢复**，反而更差 |
+
+中间量（同一批冻结检索）：`answer_in_snippets≈17.5%`；原 DPO report 含答案 **11/166**；BC 重生 report 含答案 **3/166**。相对原 report：BC report **+0/−11**。
+
+**判定：** 不支持「主要是共享 LoRA 的 report 负迁移、换 BC report 就能救回」。在相同 query-DPO 检索上，BC report 既拉不高 EM，也写不进答案；退步更像 **query-DPO 检索/证据链**（外加长 tool 栈上 BC 报告生成不匹配），而不是「只要换回 BC report adapter」。
+
 ### 8.3 官方 Qwen3-32B LLM judge（本地）
 
 训练/既往 holdout 用的是 **Exact Match**，不是官方主榜 judge。本地复评：

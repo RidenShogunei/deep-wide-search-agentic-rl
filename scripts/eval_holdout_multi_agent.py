@@ -77,7 +77,14 @@ def main():
         "--ids-file",
         type=Path,
         default=None,
-        help="Optional JSON list of query_ids to evaluate (intersects holdout)",
+        help="Optional JSON list of query_ids to evaluate (intersects selected subset)",
+    )
+    ap.add_argument(
+        "--subset",
+        type=str,
+        default="holdout",
+        choices=("holdout", "train", "all"),
+        help="Which split to evaluate: holdout (default), train, or all decrypted ids",
     )
     ap.add_argument(
         "--skip-ids-file",
@@ -109,7 +116,14 @@ def main():
     cfg = yaml.safe_load(args.config.read_text())
     dec = ROOT / cfg["decrypted_jsonl"]
     split = load_or_create_split(dec, args.split)
-    holdout = set(split["holdout_ids"])
+    holdout = {str(x) for x in split["holdout_ids"]}
+    train_ids = {str(x) for x in split["train_ids"]}
+    if args.subset == "holdout":
+        allow = holdout
+    elif args.subset == "train":
+        allow = train_ids
+    else:
+        allow = holdout | train_ids
 
     fixed_map: dict[str, list] = {}
     if args.fixed_reports is not None:
@@ -126,7 +140,7 @@ def main():
         print(f"[eval] fixed_reports loaded={len(fixed_map)} from {args.fixed_reports}")
 
     all_tasks = load_decrypted_jsonl(dec)
-    tasks = [t for t in all_tasks if str(t.get("query_id")) in holdout]
+    tasks = [t for t in all_tasks if str(t.get("query_id")) in allow]
     # stable order
     tasks.sort(
         key=lambda t: (
@@ -173,8 +187,10 @@ def main():
 
     pending = [t for t in tasks if str(t.get("query_id")) not in done]
     print(
-        f"[eval] holdout={len(holdout)} selected={len(tasks)} "
-        f"pending={len(pending)} device={cfg.get('device', 'cuda')}"
+        f"[eval] subset={args.subset} allow={len(allow)} "
+        f"holdout={len(holdout)} train={len(train_ids)} "
+        f"selected={len(tasks)} pending={len(pending)} "
+        f"device={cfg.get('device', 'cuda')}"
     )
 
     tools = BrowseCompPlusTools.from_bm25(
@@ -335,14 +351,30 @@ def main():
                 except Exception:
                     continue
     scored = [r for r in all_rows if r.get("error") is None]
+    n_correct = sum(1 for r in scored if r.get("correct"))
+    by_split: dict[str, list] = {"holdout": [], "train": [], "other": []}
+    for r in scored:
+        qid = str(r.get("query_id"))
+        if qid in holdout:
+            by_split["holdout"].append(r)
+        elif qid in train_ids:
+            by_split["train"].append(r)
+        else:
+            by_split["other"].append(r)
+
+    def _acc(rows: list) -> dict:
+        n = len(rows)
+        c = sum(1 for r in rows if r.get("correct"))
+        return {"n": n, "n_correct": c, "accuracy": (c / n) if n else 0.0}
+
     summary = {
         "out": str(args.out),
+        "subset": args.subset,
         "n_rows": len(all_rows),
         "n_scored": len(scored),
+        "n_correct": n_correct,
         "n_errors": sum(1 for r in all_rows if r.get("error")),
-        "accuracy": (
-            sum(1 for r in scored if r.get("correct")) / len(scored) if scored else 0.0
-        ),
+        "accuracy": (n_correct / len(scored) if scored else 0.0),
         "mean_reward": (
             sum(float(r.get("reward") or 0) for r in scored) / len(scored)
             if scored
@@ -366,8 +398,10 @@ def main():
             if scored
             else 0.0
         ),
+        "by_split": {k: _acc(v) for k, v in by_split.items()},
         "elapsed_sec_this_run": round(time.time() - t0, 1),
         "holdout_size": len(holdout),
+        "train_size": len(train_ids),
         "main_adapter": str(main_ck),
         "sub_adapter": str(sub_ck),
         "protocol_guard": False,

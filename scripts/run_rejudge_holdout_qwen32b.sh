@@ -3,7 +3,9 @@
 set -euo pipefail
 cd /home/jinxu/deep-wide-search-agentic-rl
 source /home/jinxu/miniconda3/etc/profile.d/conda.sh
-conda activate Multi_ScienceWorld
+# Prefer dedicated judge env (vLLM); do not pollute Multi_ScienceWorld.
+CONDA_ENV="${CONDA_ENV:-qwen32b_judge}"
+conda activate "$CONDA_ENV"
 
 INPUT="${INPUT:-outputs/eval_golddoc_holdout.jsonl}"
 TP="${TP:-4}"
@@ -53,6 +55,9 @@ fi
 echo "[rejudge] model=$MODEL"
 OUT="${OUT:-${INPUT%.jsonl}_qwen32b_judge.jsonl}"
 export CUDA_VISIBLE_DEVICES="$GPUS"
+# Avoid flashinfer JIT (needs system nvcc / CUDA toolkit).
+export VLLM_USE_FLASHINFER_SAMPLER=0
+export VLLM_ALLREDUCE_USE_FLASHINFER=0
 
 CMD=(python -u scripts/rejudge_holdout_qwen32b.py
   --input "$INPUT"

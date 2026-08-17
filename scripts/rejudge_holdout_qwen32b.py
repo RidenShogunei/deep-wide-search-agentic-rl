@@ -219,11 +219,17 @@ def main() -> None:
             from vllm import LLM, SamplingParams
 
             print(f"[rejudge] loading vLLM {args.model} ...")
+            # disable_custom_all_reduce: avoid flashinfer AllReduce import crash
+            # (array.array[int] TypeError on some flashinfer builds).
+            # max_model_len: judge prompts are short; default 40k wastes KV.
             llm = LLM(
                 model=args.model,
                 tensor_parallel_size=args.tensor_parallel_size,
                 gpu_memory_utilization=args.gpu_memory_utilization,
                 trust_remote_code=True,
+                disable_custom_all_reduce=True,
+                max_model_len=8192,
+                enforce_eager=True,
             )
             sp_kwargs: dict[str, Any] = {
                 "temperature": args.temperature,
@@ -273,7 +279,12 @@ def main() -> None:
                     except Exception:
                         judge_text = str(out_obj)
                     jr = parse_judge_response(judge_text)
-                    ok = (jr.get("correct") or "").lower() == "yes"
+                    # Official parser returns bool; fallback may return "yes"/"no".
+                    c = jr.get("correct")
+                    if isinstance(c, bool):
+                        ok = c
+                    else:
+                        ok = str(c or "").strip().lower() in {"yes", "true", "1"}
                     rec = {
                         **{k: it[k] for k in (
                             "query_id", "question", "gold_answer", "final_answer",
