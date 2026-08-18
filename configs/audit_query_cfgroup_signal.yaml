@@ -1,0 +1,21 @@
+# Signal audit: counterfactual Query Process-GRPO (snip512)
+model_path: ""
+model_name_or_path: Qwen/Qwen3.5-9B
+lora_rank: 8
+lora_alpha: 16
+bf16: true
+device: cuda:0
+main_adapter: checkpoints/bc_main
+sub_adapter: checkpoints/bc_sub_golddoc
+index_path: indexes/bm25
+browsecomp_plus_root: third_party/BrowseComp-Plus
+decrypted_jsonl: data/browsecomp_plus_decrypted.jsonl
+trajectory_dir: trajectories/eval_golddoc_full830
+eval_jsonl: outputs/eval_golddoc_full830.jsonl
+top_k: 5
+snippet_max_tokens: 512
+include_get_document: false
+multihop_search: true
+enforce_query_guards: true
+main_max_new_tokens: 256
+sub_max_new_tokens: 384

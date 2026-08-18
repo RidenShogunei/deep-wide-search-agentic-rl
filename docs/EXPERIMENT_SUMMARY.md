@@ -6,6 +6,7 @@
 > 检索协议（官方对齐）：BM25 **top-5**、`snippet_max_tokens=512`、`get_document=false`
 
 **叙事完整版（原因 → 路径 → 发现）：** [`SERIES_EXPERIMENT_REPORT.md`](SERIES_EXPERIMENT_REPORT.md)  
+**下一步（分支 `exp/process-grpo-cfgroup`）：** 同状态反事实 Query Process-GRPO — [`EXP_PROCESS_GRPO_CFGROUP.md`](EXP_PROCESS_GRPO_CFGROUP.md)（先 signal audit，不拆 Query/Report LoRA，不训 Spawn）。  
 详细过程见 `docs/EXP_SUB_GOLDDOC_SEARCH.md` 及同目录其它 `EXP_*.md`。  
 **失败实验代码/配置不在 `main`：** 完整快照在分支 [`archive/failed-experiments`](https://github.com/RidenShogunei/deep-wide-search-agentic-rl/tree/archive/failed-experiments)（含原 `configs/archive/`、SPAWN/query DPO 构数与训练脚本等）。
 
