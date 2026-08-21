@@ -177,6 +177,38 @@ Failure / quality flags after `scripts/native_ma/reclassify_summaries.py`:
 Follow-up hardening (post-pilot code): Main forced-SPAWN on first turn, stronger
 Sub `result_assessment` prompts, end-of-episode `classify_episode_outcome`.
 
+### Stage C′ (n=10 validation after hardening, seed=123)
+
+```bash
+python scripts/native_ma/run_pilot.py --n 10 --seed 123 \
+  --out trajectories/native_ma/pilot_v2 --max-main-rounds 2 \
+  --sub-max-searches 3 --no-harness
+```
+
+| Metric | pilot (n=20, corrected) | pilot_v2 (n=10) |
+|--------|-------------------------|-----------------|
+| final_em | 0.30 | **0.00** |
+| process_clean_rate | 0.30 | **0.00** |
+| leakage audit | 20/20 | **10/10** |
+| post-tool `result_assessment` rate | ~low | **97.6%** (41/42) |
+| `sub_evidence_assessment_sft` | 1 | **60** |
+| answered_by_main_action | mixed | **10%** (1/10) |
+| avg_n_search | 3.55 | 4.3 |
+| evidence_doc_hit@k | 0.40 | 0.40 |
+
+Interpretation:
+
+- Assessment supervision is now usable (retry works; no placeholders).
+- Main still rarely emits `ANSWER` within 2 rounds → almost all
+  `main_no_answer` / empty-answer; EM collapses.
+- Retrieval sometimes finds evidence (0.40) but reports stay weak and Main
+  does not close the loop.
+
+Follow-up just added: on the last Main round, if reports exist and Main still
+SPAWN, force an ANSWER turn (then fall back to last report finding). Verified on
+`smoke_force_answer` (2/2 `answered_by_main_action=true`). Still not enough for
+full collection while Sub reports remain weak and EM≈0.
+
 ## Known issues
 
 1. Harness `deepseek-official` + MiniMax model id does not yet yield non-empty

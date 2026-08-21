@@ -232,6 +232,73 @@ class NativeMARunner:
                     saw_main_answer_action = True
                     break
 
+                # Last planner round with reports already in hand: prefer ANSWER
+                # over another SPAWN so episodes close with a Main decision.
+                if (
+                    round_id >= self.max_main_rounds - 1
+                    and reports_for_main
+                    and action.act_type == "SPAWN"
+                ):
+                    from native_ma.protocol import MainActionNative, MainBudget
+
+                    last = reports_for_main[-1].get("report") or {}
+                    guess = str(
+                        last.get("answer_or_finding")
+                        or (last.get("claims") or [""])[0]
+                        or ""
+                    ).strip()
+                    # Ask Main once more explicitly to ANSWER.
+                    force_user = (
+                        "Budget exhausted. You MUST ANSWER now using Sub reports only. "
+                        "Output {\"act_type\":\"ANSWER\",\"answer\":\"...\"}.\n"
+                        + dumps_user_json(
+                            main_observation_payload(
+                                question=question,
+                                reports=reports_for_main,
+                                budget=0,
+                                round_id=round_id,
+                            )
+                        )
+                    )
+                    writer.emit(
+                        "main_input",
+                        {"observation": {"force_answer": True}, "step": "final"},
+                        role="main",
+                        session_id=main.session_id,
+                    )
+                    force_turn = main.run(force_user)
+                    self._accumulate_usage(token_usage_total, force_turn.usage)
+                    writer.emit(
+                        "main_output",
+                        {
+                            "text": force_turn.text,
+                            "backend": force_turn.backend,
+                            "latency_s": force_turn.latency_s,
+                            "usage": force_turn.usage,
+                            "error": force_turn.error,
+                            "step": "final_force_answer",
+                        },
+                        role="main",
+                        session_id=main.session_id,
+                    )
+                    force_act = parse_main_action_native(force_turn.text)
+                    if force_act.act_type != "ANSWER" or not force_act.answer.strip():
+                        force_act = MainActionNative(
+                            act_type="ANSWER",
+                            answer=guess or "unknown",
+                            budget=MainBudget(max_search_calls=0),
+                        )
+                    writer.emit(
+                        "main_decision",
+                        {**force_act.to_dict(), "forced_final_answer": True},
+                        role="main",
+                        session_id=main.session_id,
+                    )
+                    final_answer = force_act.answer
+                    answered_by_main_action = True
+                    saw_main_answer_action = True
+                    break
+
                 n_sub_sessions += 1
                 sub_budget = int(action.budget.max_search_calls or self.sub_max_searches)
                 sub_budget = max(1, min(sub_budget, self.sub_max_searches))

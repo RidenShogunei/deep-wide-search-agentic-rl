@@ -180,8 +180,16 @@ class SubReportNative:
         return {"claims": claims, "evidence": evidence, "sources": sources}
 
 
+def strip_think_blocks(text: str) -> str:
+    """Remove MiniMax-style <think>...</think> wrappers from model text."""
+    if not text:
+        return ""
+    return re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
+
+
 def parse_main_action_native(text: str) -> MainActionNative:
-    obj = _extract_json_object(text) or {}
+    cleaned = strip_think_blocks(text)
+    obj = _extract_json_object(cleaned) or _extract_json_object(text) or {}
     act = str(obj.get("act_type") or obj.get("action") or "").upper()
     budget_raw = obj.get("budget") or {}
     if isinstance(budget_raw, (int, float, str)):
@@ -195,7 +203,7 @@ def parse_main_action_native(text: str) -> MainActionNative:
     if act == "ANSWER" or ("answer" in obj and act != "SPAWN"):
         return MainActionNative(
             act_type="ANSWER",
-            answer=str(obj.get("answer") or "").strip(),
+            answer=strip_think_blocks(str(obj.get("answer") or "")),
             budget=MainBudget(max_search_calls=0),
         )
     if act == "SPAWN" or obj.get("subgoal") or obj.get("jobs"):
