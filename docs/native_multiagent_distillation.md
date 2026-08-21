@@ -149,7 +149,7 @@ python scripts/native_ma/run_pilot.py --n 20 --seed 42 \
 | Metric | Value |
 |--------|-------|
 | n | 20 |
-| final_em | **0.65** |
+| final_em (corrected) | **0.30** |
 | gold_doc_hit@k | 0.40 |
 | evidence_doc_hit@k | 0.40 |
 | abd_hit@k | 0.30 |
@@ -161,17 +161,21 @@ python scripts/native_ma/run_pilot.py --n 20 --seed 42 \
 | avg_sub_sessions | 1.70 |
 | token prompt / completion | 966481 / 150466 |
 | leakage audit pass | **20/20 (100%)** |
+| process_clean_rate | **0.30** |
 | derived SFT samples | 176 (main 39, query 116, report 20, assess 1) |
 
-Failure-type tags (example episode ids in report):
+Notes on EM correction: the first pilot report showed EM≈0.65 because empty
+`final_answer` strings were falsely marked correct by Exact-Match containment
+(`"" in gold`). Reclassification forces empty answers to EM=0 → **0.30**.
 
-- `sub_no_report` — e.g. `0e0f2745-b5e6-41ad-9c9e-11ac0d73269d`
-- `main_no_answer` — e.g. `1edafefb-61d2-4061-a809-ba4cba9b6b36`
-- `wrong_answer` — e.g. `56605c77-d08e-4d81-8ee1-d19c7d6cb757`
+Failure / quality flags after `scripts/native_ma/reclassify_summaries.py`:
 
-Note: some episodes still EM=1 with early `failure_type` tags or `n_search=0`
-(Main answered from prior/report without further search). Tags are diagnostic, not
-exclusive of EM; refine tagging before full collection filters.
+- `main_no_answer` (empty or no Main ANSWER) — dominant process failure
+- `wrong_answer` / `sub_no_report`
+- quality flags: `no_search`, `main_fallback_answer`, `sub_all_reports_weak`
+
+Follow-up hardening (post-pilot code): Main forced-SPAWN on first turn, stronger
+Sub `result_assessment` prompts, end-of-episode `classify_episode_outcome`.
 
 ## Known issues
 
@@ -181,18 +185,21 @@ exclusive of EM; refine tagging before full collection filters.
 2. MiniMax returns visible `<think>` reasoning in `content`; stored in raw text.
 3. Tokenizer load for snip512 requires local HF cache / `HF_HUB_OFFLINE=1`.
 4. API cost estimate field is reserved (`null`) until pricing is wired.
-5. `failure_type` can be set mid-episode and not cleared on later recovery; do not
-   use it alone for filtering.
-6. `sub_evidence_assessment_sft` yield is low (model often omits `result_assessment`).
+5. Many episodes still end without a clean Main `ANSWER` (`main_no_answer` /
+   fallback from last report); first-turn SPAWN guard added after the pilot run.
+6. `sub_evidence_assessment_sft` yield was low on the first pilot; post-tool
+   assessment retry now recovers real `result_assessment` fields (verified on
+   `trajectories/native_ma/smoke_assess`, 3 assessment SFT samples from 1 episode).
 
 ## Full collection recommendation
 
 **Not yet for full train-split collection.** Protocol + leakage isolation look solid
-(20/20 audit). Before scaling:
+(20/20 audit), but process_clean_rate is only ~30% and corrected EM is 0.30.
+Before scaling:
 
-- Fix / clarify `failure_type` and filter episodes with `n_search=0` if the goal is
-  search-process supervision,
-- Raise structured `result_assessment` compliance in Sub prompts,
+- Re-smoke ≥5 episodes with the new SPAWN guard + assessment prompts,
+- Confirm `result_assessment` appears on most post-tool turns,
+- Filter `no_search` / empty-answer episodes out of SFT exports,
 - Optional: land a working Harness `llm-pi-ai` MiniMax route,
 
 then scale. Do not train large SFT/RL in this phase.

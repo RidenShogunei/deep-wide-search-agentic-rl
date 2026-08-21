@@ -112,6 +112,13 @@ def convert_raw_file(raw_path: str | Path) -> list[dict[str, Any]]:
                 )
             )
             if payload.get("result_assessment"):
+                ra = payload["result_assessment"]
+                # Skip placeholder assessments from enforcement fallback.
+                if (
+                    isinstance(ra, dict)
+                    and ra.get("remaining_gap") == "model_omitted_assessment"
+                ):
+                    continue
                 samples.append(
                     _sample(
                         kind="sub_evidence_assessment_sft",

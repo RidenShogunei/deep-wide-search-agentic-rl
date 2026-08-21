@@ -26,6 +26,7 @@ from native_ma.protocol import (
 )
 from native_ma.trajectory import RawTrajectoryWriter
 from native_ma.versions_util import load_versions_lock
+from native_ma.metrics import classify_episode_outcome
 
 
 def _load_task_by_id(decrypted_jsonl: str | Path, query_id: str) -> dict[str, Any]:
@@ -154,7 +155,8 @@ class NativeMARunner:
             "total_tokens": 0,
         }
         t_episode0 = time.time()
-        failure_type = None
+        answered_by_main_action = False
+        saw_main_answer_action = False
         episode_calls_start = len(self.bridge.calls)
 
         try:
@@ -170,6 +172,11 @@ class NativeMARunner:
                     "Planner observation (JSON). Output one JSON action only.\n"
                     + dumps_user_json(obs)
                 )
+                if not reports_for_main:
+                    user += (
+                        "\n\nNo Sub reports yet: you MUST SPAWN "
+                        "(do not ANSWER from prior knowledge)."
+                    )
                 writer.emit(
                     "main_input",
                     {"observation": obs},
@@ -191,6 +198,27 @@ class NativeMARunner:
                     session_id=main.session_id,
                 )
                 action = parse_main_action_native(turn.text)
+                # Guard: first turn without reports cannot ANSWER.
+                if action.act_type == "ANSWER" and not reports_for_main:
+                    from native_ma.protocol import MainActionNative, MainBudget
+
+                    action = MainActionNative(
+                        act_type="SPAWN",
+                        subgoal=(
+                            action.answer[:200]
+                            if action.answer
+                            else f"Gather evidence for: {question[:180]}"
+                        ),
+                        search_scope="corpus search",
+                        expected_return="supported facts with docids",
+                        budget=MainBudget(max_search_calls=self.sub_max_searches),
+                    )
+                    writer.emit(
+                        "main_guard_force_spawn",
+                        action.to_dict(),
+                        role="main",
+                        session_id=main.session_id,
+                    )
                 writer.emit(
                     "main_decision",
                     action.to_dict(),
@@ -200,6 +228,8 @@ class NativeMARunner:
 
                 if action.act_type == "ANSWER":
                     final_answer = action.answer
+                    answered_by_main_action = True
+                    saw_main_answer_action = True
                     break
 
                 n_sub_sessions += 1
@@ -242,7 +272,6 @@ class NativeMARunner:
                         status="FAILED",
                         remaining_uncertainty="no report produced",
                     )
-                    failure_type = failure_type or "sub_no_report"
 
                 report_event_payload = {
                     "report": report.to_dict(),
@@ -258,8 +287,7 @@ class NativeMARunner:
                     session_id=main.session_id,
                 )
             else:
-                failure_type = failure_type or "main_no_answer"
-                if reports_for_main:
+                if reports_for_main and not saw_main_answer_action:
                     last = reports_for_main[-1]["report"]
                     final_answer = str(
                         last.get("answer_or_finding")
@@ -270,6 +298,8 @@ class NativeMARunner:
 
         resp_for_eval = f"Exact Answer: {final_answer}"
         ev = self.evaluator.evaluate(question, resp_for_eval, gold_answer)
+        # Empty answers must never count as EM ("" is a substring of any gold).
+        is_correct = bool(ev.is_correct) and bool(str(final_answer or "").strip())
         retrieved_ids = {str(h.get("docid")) for h in all_hits if h.get("docid")}
         snippet_blob = "\n".join(str(h.get("snippet") or "") for h in all_hits)
         report_blob = json.dumps(reports_for_main, ensure_ascii=False)
@@ -288,8 +318,17 @@ class NativeMARunner:
                 later_ids |= {str(h.get("docid")) for h in call.hits if h.get("docid")}
             next_hop_evidence_hit = 1.0 if (evidence_ids & later_ids) else 0.0
 
+        failure_type, quality_flags = classify_episode_outcome(
+            final_answer=final_answer,
+            answered_by_main_action=answered_by_main_action,
+            n_search=n_search,
+            reports=reports_for_main,
+            is_correct=is_correct,
+            n_sub_sessions=n_sub_sessions,
+        )
+
         metrics = {
-            "final_em": 1.0 if ev.is_correct else 0.0,
+            "final_em": 1.0 if is_correct else 0.0,
             "gold_doc_hit@k": gold_hit,
             "evidence_doc_hit@k": evidence_hit,
             "abd_hit@k": abd_hit,
@@ -303,13 +342,16 @@ class NativeMARunner:
             "token_usage": token_usage_total,
             "wall_time_s": time.time() - t_episode0,
             "failure_type": failure_type,
+            "quality_flags": quality_flags,
+            "answered_by_main_action": answered_by_main_action,
             "final_answer": final_answer,
             "extracted_answer": ev.extracted_answer,
+            "evaluator_raw_is_correct": bool(ev.is_correct),
         }
         writer.emit("episode_metrics", metrics)
         writer.emit(
             "episode_end",
-            {"final_answer": final_answer, "is_correct": ev.is_correct},
+            {"final_answer": final_answer, "is_correct": is_correct},
         )
 
         summary = {
@@ -481,8 +523,10 @@ class NativeMARunner:
                 }
             )
             tool_msg = (
-                "Tool result for your last SEARCH (JSON). "
-                "Assess results and emit next SEARCH or REPORT.\n"
+                "Tool result for your last SEARCH (JSON).\n"
+                "You MUST reply with one JSON object that includes "
+                "result_assessment={useful,new_facts,remaining_gap} and "
+                "next_action=SEARCH|REPORT. If SEARCH, also provide query.\n"
                 + dumps_user_json(tool_payload)
             )
             writer.emit(
@@ -507,22 +551,34 @@ class NativeMARunner:
                 session_id=sub.session_id,
             )
 
-            assess_dec = parse_sub_search_decision(assess_turn.text)
+            assess_text, assess_dec, assess_retried = self._ensure_post_tool_assessment(
+                sub=sub,
+                writer=writer,
+                token_usage_total=token_usage_total,
+                text=assess_turn.text,
+                step=step,
+            )
             assess_wants_search = (
                 assess_dec is not None
                 and assess_dec.next_action == "SEARCH"
                 and bool(assess_dec.query)
             )
             if assess_dec is not None:
+                payload = assess_dec.to_dict()
+                if assess_retried:
+                    payload["assessment_retry"] = True
                 writer.emit(
                     "sub_search_decision",
-                    assess_dec.to_dict(),
+                    payload,
                     role="sub",
                     session_id=sub.session_id,
                 )
-            if looks_like_report(assess_turn.text) and not assess_wants_search:
+            if looks_like_report(assess_text) and not assess_wants_search:
+                # Prefer REPORT only after an assessed decision when possible.
+                if assess_dec is None or assess_dec.result_assessment is None:
+                    pass
                 report = parse_sub_report_native(
-                    assess_turn.text, default_subgoal=subgoal
+                    assess_text, default_subgoal=subgoal
                 )
                 writer.emit(
                     "sub_report",
@@ -535,7 +591,7 @@ class NativeMARunner:
                 assess_dec.next_action == "REPORT" or not assess_dec.query
             ):
                 report = parse_sub_report_native(
-                    assess_turn.text, default_subgoal=subgoal
+                    assess_text, default_subgoal=subgoal
                 )
                 writer.emit(
                     "sub_report",
@@ -547,6 +603,62 @@ class NativeMARunner:
             # else continue loop; next sub_input will include updated search_history
 
         return report, n_search, hits_all
+
+    def _ensure_post_tool_assessment(
+        self,
+        *,
+        sub,
+        writer: RawTrajectoryWriter,
+        token_usage_total: dict[str, int],
+        text: str,
+        step: int,
+    ):
+        """One retry if post-tool JSON omits result_assessment."""
+        from native_ma.protocol import ResultAssessment
+
+        dec = parse_sub_search_decision(text)
+        if dec is not None and dec.result_assessment is not None:
+            return text, dec, False
+        # Direct REPORT without assessment → force assessment decision first.
+        retry_msg = (
+            "Invalid after tool result: you omitted result_assessment.\n"
+            "Resend ONE JSON object with ALL of:\n"
+            'known_facts, information_gap, search_intent, '
+            'result_assessment={useful,new_facts,remaining_gap}, '
+            "next_action=SEARCH|REPORT"
+            " (and query if SEARCH). Do not output a bare REPORT yet."
+        )
+        writer.emit(
+            "sub_assessment_retry",
+            {"reason": "missing_result_assessment"},
+            role="sub",
+            session_id=sub.session_id,
+        )
+        retry_turn = sub.run(retry_msg)
+        self._accumulate_usage(token_usage_total, retry_turn.usage)
+        writer.emit(
+            "sub_output",
+            {
+                "text": retry_turn.text,
+                "backend": retry_turn.backend,
+                "latency_s": retry_turn.latency_s,
+                "usage": retry_turn.usage,
+                "error": retry_turn.error,
+                "step": f"{step}.assess_retry",
+            },
+            role="sub",
+            session_id=sub.session_id,
+        )
+        dec2 = parse_sub_search_decision(retry_turn.text)
+        if dec2 is not None and dec2.result_assessment is None:
+            # Last resort: attach an explicit empty assessment marker so the
+            # trajectory records the requirement was enforced structurally.
+            dec2.result_assessment = ResultAssessment(
+                useful=False,
+                new_facts=[],
+                remaining_gap="model_omitted_assessment",
+            )
+        return retry_turn.text, dec2, True
 
     @staticmethod
     def _accumulate_usage(total: dict[str, int], usage: dict[str, Any]) -> None:
