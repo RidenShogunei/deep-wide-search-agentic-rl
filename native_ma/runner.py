@@ -169,7 +169,10 @@ class NativeMARunner:
                     round_id=round_id,
                 )
                 user = (
-                    "Planner observation (JSON). Output one JSON action only.\n"
+                    "BrowseComp-Plus planner observation (JSON).\n"
+                    "If SPAWN: give one focused retrieval subgoal.\n"
+                    "If ANSWER: give a succinct Exact-Answer-like span only.\n"
+                    "Output one JSON action only.\n"
                     + dumps_user_json(obs)
                 )
                 if not reports_for_main:
@@ -250,7 +253,9 @@ class NativeMARunner:
                     # Ask Main once more explicitly to ANSWER.
                     force_user = (
                         "Budget exhausted. You MUST ANSWER now using Sub reports only. "
-                        "Output {\"act_type\":\"ANSWER\",\"answer\":\"...\"}.\n"
+                        "Output {\"act_type\":\"ANSWER\",\"answer\":\"<succinct Exact Answer span>\"}. "
+                        "Prefer a concrete name/title/number from claims/evidence; "
+                        "avoid long explanations.\n"
                         + dumps_user_json(
                             main_observation_payload(
                                 question=question,
@@ -463,9 +468,13 @@ class NativeMARunner:
                 share_question=self.share_question_with_sub,
             )
             prompt = (
-                "Sub observation (JSON). Emit SEARCH decision or REPORT JSON.\n"
+                "BrowseComp-Plus Sub observation (JSON).\n"
+                "Use short keyword queries; extract short claims + docids from snippets.\n"
+                "Emit SEARCH decision or REPORT JSON "
+                "(REPORT must include non-empty claims/evidence when possible).\n"
                 if step == 0
-                else "Continue. Emit next SEARCH decision or final REPORT JSON.\n"
+                else "Continue deep research. Prefer a new short keyword query if prior hits were weak.\n"
+                "Emit next SEARCH decision or final REPORT JSON.\n"
             ) + dumps_user_json(sub_obs)
             writer.emit(
                 "sub_input",
@@ -497,27 +506,29 @@ class NativeMARunner:
             )
 
             if looks_like_report(sub_turn.text) and not wants_search:
-                report = parse_sub_report_native(
-                    sub_turn.text, default_subgoal=subgoal
-                )
-                writer.emit(
-                    "sub_report",
-                    report.to_dict(),
-                    role="sub",
-                    session_id=sub.session_id,
+                report = self._finalize_sub_report(
+                    sub=sub,
+                    writer=writer,
+                    token_usage_total=token_usage_total,
+                    text=sub_turn.text,
+                    subgoal=subgoal,
+                    assess_dec=decision,
+                    search_history=search_history,
+                    step=f"{step}.early_report",
                 )
                 break
 
             if decision is None:
                 if looks_like_report(sub_turn.text):
-                    report = parse_sub_report_native(
-                        sub_turn.text, default_subgoal=subgoal
-                    )
-                    writer.emit(
-                        "sub_report",
-                        report.to_dict(),
-                        role="sub",
-                        session_id=sub.session_id,
+                    report = self._finalize_sub_report(
+                        sub=sub,
+                        writer=writer,
+                        token_usage_total=token_usage_total,
+                        text=sub_turn.text,
+                        subgoal=subgoal,
+                        assess_dec=None,
+                        search_history=search_history,
+                        step=f"{step}.early_report",
                     )
                     break
                 writer.emit(
@@ -536,14 +547,15 @@ class NativeMARunner:
             )
 
             if decision.next_action == "REPORT" or not decision.query:
-                report = parse_sub_report_native(
-                    sub_turn.text, default_subgoal=subgoal
-                )
-                writer.emit(
-                    "sub_report",
-                    report.to_dict(),
-                    role="sub",
-                    session_id=sub.session_id,
+                report = self._finalize_sub_report(
+                    sub=sub,
+                    writer=writer,
+                    token_usage_total=token_usage_total,
+                    text=sub_turn.text,
+                    subgoal=subgoal,
+                    assess_dec=decision,
+                    search_history=search_history,
+                    step=f"{step}.early_report",
                 )
                 break
 
@@ -591,9 +603,11 @@ class NativeMARunner:
             )
             tool_msg = (
                 "Tool result for your last SEARCH (JSON).\n"
+                "Extract any usable short facts and docids from snippets.\n"
                 "You MUST reply with one JSON object that includes "
                 "result_assessment={useful,new_facts,remaining_gap} and "
-                "next_action=SEARCH|REPORT. If SEARCH, also provide query.\n"
+                "next_action=SEARCH|REPORT. If SEARCH, use a NEW short keyword query.\n"
+                "If REPORT, fill answer_or_finding + claims + evidence quotes + sources.\n"
                 + dumps_user_json(tool_payload)
             )
             writer.emit(
@@ -641,35 +655,143 @@ class NativeMARunner:
                     session_id=sub.session_id,
                 )
             if looks_like_report(assess_text) and not assess_wants_search:
-                # Prefer REPORT only after an assessed decision when possible.
-                if assess_dec is None or assess_dec.result_assessment is None:
-                    pass
-                report = parse_sub_report_native(
-                    assess_text, default_subgoal=subgoal
-                )
-                writer.emit(
-                    "sub_report",
-                    report.to_dict(),
-                    role="sub",
-                    session_id=sub.session_id,
+                report = self._finalize_sub_report(
+                    sub=sub,
+                    writer=writer,
+                    token_usage_total=token_usage_total,
+                    text=assess_text,
+                    subgoal=subgoal,
+                    assess_dec=assess_dec,
+                    search_history=search_history,
+                    step=f"{step}.report",
                 )
                 break
             if assess_dec is not None and (
                 assess_dec.next_action == "REPORT" or not assess_dec.query
             ):
-                report = parse_sub_report_native(
-                    assess_text, default_subgoal=subgoal
-                )
-                writer.emit(
-                    "sub_report",
-                    report.to_dict(),
-                    role="sub",
-                    session_id=sub.session_id,
+                report = self._finalize_sub_report(
+                    sub=sub,
+                    writer=writer,
+                    token_usage_total=token_usage_total,
+                    text=assess_text,
+                    subgoal=subgoal,
+                    assess_dec=assess_dec,
+                    search_history=search_history,
+                    step=f"{step}.report",
                 )
                 break
             # else continue loop; next sub_input will include updated search_history
 
         return report, n_search, hits_all
+
+    @staticmethod
+    def _report_is_weak(report) -> bool:
+        return not (
+            (report.claims and any(str(c).strip() for c in report.claims))
+            or str(report.answer_or_finding or "").strip()
+            or (report.evidence and any(getattr(e, "quote_or_snippet", "") for e in report.evidence))
+        )
+
+    def _finalize_sub_report(
+        self,
+        *,
+        sub,
+        writer: RawTrajectoryWriter,
+        token_usage_total: dict[str, int],
+        text: str,
+        subgoal: str,
+        assess_dec,
+        search_history: list[dict[str, Any]],
+        step: str,
+    ):
+        """Ensure REPORT has concrete claims/finding; retry once if empty."""
+        from native_ma.protocol import EvidenceItem, SubReportNative
+
+        report = parse_sub_report_native(text, default_subgoal=subgoal)
+        if not self._report_is_weak(report):
+            writer.emit(
+                "sub_report",
+                report.to_dict(),
+                role="sub",
+                session_id=sub.session_id,
+            )
+            return report
+
+        retry_msg = (
+            "Invalid REPORT: claims/answer_or_finding/evidence are empty.\n"
+            "Output ONE full REPORT JSON now with:\n"
+            "- answer_or_finding: succinct Exact-Answer-like span or best candidate\n"
+            "- claims: 1-3 short factual findings from snippets\n"
+            "- evidence: quotes with doc_id from tool hits\n"
+            "- sources: docids\n"
+            "- status: SUPPORTED|PARTIAL|FAILED\n"
+            f"Subgoal: {subgoal}\n"
+            f"Recent search history: {json.dumps(search_history[-3:], ensure_ascii=False)}"
+        )
+        writer.emit(
+            "sub_report_retry",
+            {"reason": "empty_report_fields"},
+            role="sub",
+            session_id=sub.session_id,
+        )
+        retry_turn = sub.run(retry_msg)
+        self._accumulate_usage(token_usage_total, retry_turn.usage)
+        writer.emit(
+            "sub_output",
+            {
+                "text": retry_turn.text,
+                "backend": retry_turn.backend,
+                "latency_s": retry_turn.latency_s,
+                "usage": retry_turn.usage,
+                "error": retry_turn.error,
+                "step": f"{step}_retry",
+            },
+            role="sub",
+            session_id=sub.session_id,
+        )
+        report = parse_sub_report_native(retry_turn.text, default_subgoal=subgoal)
+
+        if self._report_is_weak(report):
+            # Last resort: lift facts from assessment / history so Main is not empty-handed.
+            facts = []
+            if assess_dec is not None:
+                facts.extend([str(x) for x in (assess_dec.known_facts or []) if str(x).strip()])
+                ra = assess_dec.result_assessment
+                if ra is not None:
+                    facts.extend([str(x) for x in (ra.new_facts or []) if str(x).strip()])
+            facts = [f for f in facts if f][:3]
+            docids = []
+            for h in search_history:
+                for d in h.get("top_docids") or []:
+                    if d and str(d) not in docids:
+                        docids.append(str(d))
+            report = SubReportNative(
+                subgoal=subgoal,
+                status="PARTIAL" if facts else "FAILED",
+                answer_or_finding=facts[0] if facts else "",
+                claims=facts,
+                sources=docids[:5],
+                evidence=[
+                    EvidenceItem(doc_id=d, quote_or_snippet="", source_rank=i)
+                    for i, d in enumerate(docids[:3])
+                ],
+                remaining_uncertainty="model omitted filled report; synthesized from assessments",
+                suggested_next_hop="",
+            )
+            writer.emit(
+                "sub_report_synthesized",
+                {"from_assessment_facts": True},
+                role="sub",
+                session_id=sub.session_id,
+            )
+
+        writer.emit(
+            "sub_report",
+            {**report.to_dict(), "report_retry": True},
+            role="sub",
+            session_id=sub.session_id,
+        )
+        return report
 
     def _ensure_post_tool_assessment(
         self,

@@ -209,6 +209,35 @@ SPAWN, force an ANSWER turn (then fall back to last report finding). Verified on
 `smoke_force_answer` (2/2 `answered_by_main_action=true`). Still not enough for
 full collection while Sub reports remain weak and EM≈0.
 
+### Prompt alignment (v2) — BrowseComp-Plus Exact Answer style
+
+`PROMPT_SCHEMA_VERSION=native_ma.prompt.v2` reframes Main/Sub after official
+`QUERY_TEMPLATE_NO_GET_DOCUMENT` + online multi_agent claim/docid habits:
+
+- Sub: short keyword queries, extract snippet claims + docids, Exact-Answer-like
+  `answer_or_finding`, refuse empty REPORT bodies (retry + optional synthesize).
+- Main: succinct span ANSWER; force final ANSWER when budget ends.
+
+Smoke `smoke_prompt_v2b` (ids 5/311): EM **0.5**, nonempty reports, Main ANSWER
+rate 1.0, evidence_doc_hit@k 1.0 on n=2.
+
+### Stage C′′ (n=10, seed=123, prompt v2) vs pilot_v2
+
+Same ids as pilot_v2; prompts + report-fill retry:
+
+| Metric | pilot_v2 | **pilot_v3** |
+|--------|----------|--------------|
+| final_em | 0.00 | 0.00 |
+| answered_by_main_action | 0.10 | **1.00** |
+| report nonempty (claims/finding) | 0.21 | **0.60** |
+| evidence_doc_hit@k | 0.40 | **0.50** |
+| post-tool assessment rate | 0.98 | **1.00** |
+| leakage audit | 10/10 | **10/10** |
+
+Prompt alignment fixed the empty-report / no-ANSWER process failure mode on this
+seed, but EM remains 0 — retrieval/answer span quality is still the bottleneck,
+not schema compliance alone.
+
 ## Known issues
 
 1. Harness `deepseek-official` + MiniMax model id does not yet yield non-empty
