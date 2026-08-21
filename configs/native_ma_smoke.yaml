@@ -1,0 +1,13 @@
+# Native MA smoke defaults
+index: indexes/bm25
+decrypted: data/browsecomp_plus_decrypted.jsonl
+split: data/bc/split_ids.json
+n: 3
+seed: 42
+max_main_rounds: 2
+sub_max_searches: 3
+k: 5
+snippet_max_tokens: 512
+prefer_harness: true
+model: MiniMax-M3
+trajectory_dir: trajectories/native_ma/smoke

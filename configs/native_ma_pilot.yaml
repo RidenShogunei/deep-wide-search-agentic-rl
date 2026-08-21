@@ -1,0 +1,13 @@
+# Native MA pilot (max 20 train questions)
+index: indexes/bm25
+decrypted: data/browsecomp_plus_decrypted.jsonl
+split: data/bc/split_ids.json
+n: 20
+seed: 42
+max_main_rounds: 3
+sub_max_searches: 4
+k: 5
+snippet_max_tokens: 512
+prefer_harness: true
+model: MiniMax-M3
+trajectory_dir: trajectories/native_ma/pilot

@@ -1,0 +1,569 @@
+"""Native Main–Sub episode runner with isolated sessions + BM25 bridge."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+os.environ.setdefault("OPENAI_API_KEY", "sk-dummy")
+
+from envs.browsecomp_plus.evaluator import BrowseCompPlusEvaluator
+from native_ma import PROMPT_SCHEMA_VERSION, SCHEMA_VERSION
+from native_ma.bm25_bridge import BM25Bridge
+from native_ma.harness_sessions import make_main_session, make_sub_session
+from native_ma.protocol import (
+    dumps_user_json,
+    looks_like_report,
+    main_observation_payload,
+    parse_main_action_native,
+    parse_sub_report_native,
+    parse_sub_search_decision,
+    sub_observation_payload,
+)
+from native_ma.trajectory import RawTrajectoryWriter
+from native_ma.versions_util import load_versions_lock
+
+
+def _load_task_by_id(decrypted_jsonl: str | Path, query_id: str) -> dict[str, Any]:
+    qid = str(query_id)
+    with Path(decrypted_jsonl).open("r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            if str(obj.get("query_id")) == qid:
+                return {
+                    "query_id": qid,
+                    "question": obj["query"],
+                    "answer": obj["answer"],
+                    "evidence_docs": obj.get("evidence_docs"),
+                    "gold_docs": obj.get("gold_docs"),
+                }
+    raise KeyError(f"query_id not found: {qid}")
+
+
+def _doc_ids(docs: Any) -> set[str]:
+    out: set[str] = set()
+    if not docs:
+        return out
+    if isinstance(docs, dict):
+        docs = [docs]
+    for d in docs:
+        if isinstance(d, dict):
+            for k in ("docid", "id", "doc_id"):
+                if d.get(k) is not None:
+                    out.add(str(d[k]))
+                    break
+        elif isinstance(d, str):
+            out.add(d)
+    return out
+
+
+def _answer_in_text(answer: str, text: str) -> bool:
+    ans = (answer or "").strip()
+    if len(ans) < 3:
+        return False
+    return ans.lower() in (text or "").lower()
+
+
+class NativeMARunner:
+    def __init__(
+        self,
+        *,
+        index_path: str = "indexes/bm25",
+        trajectory_dir: str = "trajectories/native_ma",
+        session_root: str = "trajectories/native_ma/sessions",
+        max_main_rounds: int = 3,
+        sub_max_searches: int = 4,
+        k: int = 5,
+        snippet_max_tokens: int = 512,
+        share_question_with_sub: bool = True,
+        prefer_harness: bool = True,
+        model: str | None = None,
+    ):
+        self.bridge = BM25Bridge.from_index(
+            index_path, k=k, snippet_max_tokens=snippet_max_tokens
+        )
+        self.trajectory_dir = Path(trajectory_dir)
+        self.session_root = Path(session_root)
+        self.max_main_rounds = max_main_rounds
+        self.sub_max_searches = sub_max_searches
+        self.share_question_with_sub = share_question_with_sub
+        self.prefer_harness = prefer_harness
+        self.model = model
+        self.evaluator = BrowseCompPlusEvaluator(mode="exact_match")
+        self.versions = load_versions_lock()
+
+    def run_task(self, task: dict[str, Any], *, split: str = "train") -> dict[str, Any]:
+        question = str(task["question"])
+        gold_answer = str(task["answer"])
+        query_id = str(task.get("query_id") or "")
+        gold_ids = _doc_ids(task.get("gold_docs"))
+        evidence_ids = _doc_ids(task.get("evidence_docs"))
+
+        episode_id = str(uuid.uuid4())
+        writer = RawTrajectoryWriter(
+            self.trajectory_dir,
+            episode_id=episode_id,
+            meta={
+                "query_id": query_id,
+                "split": split,
+                "provider": "minimax",
+                "model": self.model or os.environ.get("MINIMAX_MODEL") or "MiniMax-M3",
+                "harness_versions": self.versions,
+                "prompt_schema_version": PROMPT_SCHEMA_VERSION,
+                "schema_version": SCHEMA_VERSION,
+                "prefer_harness": self.prefer_harness,
+            },
+        )
+        writer.write_labels(
+            {
+                "query_id": query_id,
+                "split": split,
+                "answer": gold_answer,
+                "gold_docs": task.get("gold_docs"),
+                "evidence_docs": task.get("evidence_docs"),
+            }
+        )
+
+        main = make_main_session(
+            self.session_root / episode_id,
+            prefer_harness=self.prefer_harness,
+            model=self.model,
+        )
+        writer.emit(
+            "session_created",
+            {"role": "main", "session_id": main.session_id, "backend": main.backend},
+            role="main",
+            session_id=main.session_id,
+        )
+
+        reports_for_main: list[dict[str, Any]] = []
+        all_hits: list[dict[str, Any]] = []
+        n_search = 0
+        n_main_rounds = 0
+        n_sub_sessions = 0
+        final_answer = ""
+        token_usage_total: dict[str, int] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
+        t_episode0 = time.time()
+        failure_type = None
+        episode_calls_start = len(self.bridge.calls)
+
+        try:
+            for round_id in range(self.max_main_rounds):
+                n_main_rounds += 1
+                obs = main_observation_payload(
+                    question=question,
+                    reports=reports_for_main,
+                    budget=max(0, self.sub_max_searches),
+                    round_id=round_id,
+                )
+                user = (
+                    "Planner observation (JSON). Output one JSON action only.\n"
+                    + dumps_user_json(obs)
+                )
+                writer.emit(
+                    "main_input",
+                    {"observation": obs},
+                    role="main",
+                    session_id=main.session_id,
+                )
+                turn = main.run(user)
+                self._accumulate_usage(token_usage_total, turn.usage)
+                writer.emit(
+                    "main_output",
+                    {
+                        "text": turn.text,
+                        "backend": turn.backend,
+                        "latency_s": turn.latency_s,
+                        "usage": turn.usage,
+                        "error": turn.error,
+                    },
+                    role="main",
+                    session_id=main.session_id,
+                )
+                action = parse_main_action_native(turn.text)
+                writer.emit(
+                    "main_decision",
+                    action.to_dict(),
+                    role="main",
+                    session_id=main.session_id,
+                )
+
+                if action.act_type == "ANSWER":
+                    final_answer = action.answer
+                    break
+
+                n_sub_sessions += 1
+                sub_budget = int(action.budget.max_search_calls or self.sub_max_searches)
+                sub_budget = max(1, min(sub_budget, self.sub_max_searches))
+                sub = make_sub_session(
+                    self.session_root / episode_id,
+                    prefer_harness=self.prefer_harness,
+                    model=self.model,
+                )
+                writer.emit(
+                    "session_created",
+                    {
+                        "role": "sub",
+                        "session_id": sub.session_id,
+                        "backend": sub.backend,
+                        "subgoal": action.subgoal,
+                    },
+                    role="sub",
+                    session_id=sub.session_id,
+                )
+
+                report, n_search_delta, hits = self._run_sub(
+                    sub=sub,
+                    writer=writer,
+                    subgoal=action.subgoal,
+                    question=question,
+                    sub_budget=sub_budget,
+                    token_usage_total=token_usage_total,
+                )
+                n_search += n_search_delta
+                all_hits.extend(hits)
+                sub.close()
+
+                if report is None:
+                    from native_ma.protocol import SubReportNative
+
+                    report = SubReportNative(
+                        subgoal=action.subgoal,
+                        status="FAILED",
+                        remaining_uncertainty="no report produced",
+                    )
+                    failure_type = failure_type or "sub_no_report"
+
+                report_event_payload = {
+                    "report": report.to_dict(),
+                    "legacy": report.to_legacy_dict(),
+                    "from_sub_session": sub.session_id,
+                    "subgoal": action.subgoal,
+                }
+                reports_for_main.append(report_event_payload)
+                writer.emit(
+                    "main_received_report",
+                    report_event_payload,
+                    role="main",
+                    session_id=main.session_id,
+                )
+            else:
+                failure_type = failure_type or "main_no_answer"
+                if reports_for_main:
+                    last = reports_for_main[-1]["report"]
+                    final_answer = str(
+                        last.get("answer_or_finding")
+                        or (last.get("claims") or [""])[0]
+                    )
+        finally:
+            main.close()
+
+        resp_for_eval = f"Exact Answer: {final_answer}"
+        ev = self.evaluator.evaluate(question, resp_for_eval, gold_answer)
+        retrieved_ids = {str(h.get("docid")) for h in all_hits if h.get("docid")}
+        snippet_blob = "\n".join(str(h.get("snippet") or "") for h in all_hits)
+        report_blob = json.dumps(reports_for_main, ensure_ascii=False)
+        gold_hit = 1.0 if (gold_ids and (gold_ids & retrieved_ids)) else 0.0
+        evidence_hit = (
+            1.0 if (evidence_ids and (evidence_ids & retrieved_ids)) else 0.0
+        )
+        abd_hit = 1.0 if _answer_in_text(gold_answer, snippet_blob) else 0.0
+        answer_visible = 1.0 if _answer_in_text(gold_answer, snippet_blob) else 0.0
+        report_retention = 1.0 if _answer_in_text(gold_answer, report_blob) else 0.0
+        next_hop_evidence_hit = 0.0
+        ep_calls = self.bridge.calls[episode_calls_start:]
+        if evidence_ids and len(ep_calls) >= 2:
+            later_ids: set[str] = set()
+            for call in ep_calls[1:]:
+                later_ids |= {str(h.get("docid")) for h in call.hits if h.get("docid")}
+            next_hop_evidence_hit = 1.0 if (evidence_ids & later_ids) else 0.0
+
+        metrics = {
+            "final_em": 1.0 if ev.is_correct else 0.0,
+            "gold_doc_hit@k": gold_hit,
+            "evidence_doc_hit@k": evidence_hit,
+            "abd_hit@k": abd_hit,
+            "answer_visible@512": answer_visible,
+            "next_hop_evidence_hit": next_hop_evidence_hit,
+            "report_evidence_retention": report_retention,
+            "n_search": n_search,
+            "n_main_rounds": n_main_rounds,
+            "n_sub_sessions": n_sub_sessions,
+            "n_unique_docids": len(retrieved_ids),
+            "token_usage": token_usage_total,
+            "wall_time_s": time.time() - t_episode0,
+            "failure_type": failure_type,
+            "final_answer": final_answer,
+            "extracted_answer": ev.extracted_answer,
+        }
+        writer.emit("episode_metrics", metrics)
+        writer.emit(
+            "episode_end",
+            {"final_answer": final_answer, "is_correct": ev.is_correct},
+        )
+
+        summary = {
+            "episode_id": episode_id,
+            "query_id": query_id,
+            "split": split,
+            "raw_path": str(writer.path),
+            "labels_path": str(writer.labels_path),
+            "main_session_id": main.session_id,
+            "metrics": metrics,
+            "reports": reports_for_main,
+        }
+        summary_path = self.trajectory_dir / f"{episode_id}.summary.json"
+        summary_path.write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return summary
+
+    def _run_sub(
+        self,
+        *,
+        sub,
+        writer: RawTrajectoryWriter,
+        subgoal: str,
+        question: str,
+        sub_budget: int,
+        token_usage_total: dict[str, int],
+    ):
+        search_history: list[dict[str, Any]] = []
+        hits_all: list[dict[str, Any]] = []
+        n_search = 0
+        report = None
+        max_steps = sub_budget * 2 + 2
+
+        for step in range(max_steps):
+            remaining = max(0, sub_budget - n_search)
+            sub_obs = sub_observation_payload(
+                subgoal=subgoal,
+                question=question,
+                tool_budget=remaining,
+                search_history=search_history,
+                share_question=self.share_question_with_sub,
+            )
+            prompt = (
+                "Sub observation (JSON). Emit SEARCH decision or REPORT JSON.\n"
+                if step == 0
+                else "Continue. Emit next SEARCH decision or final REPORT JSON.\n"
+            ) + dumps_user_json(sub_obs)
+            writer.emit(
+                "sub_input",
+                {"observation": sub_obs, "step": step},
+                role="sub",
+                session_id=sub.session_id,
+            )
+            sub_turn = sub.run(prompt)
+            self._accumulate_usage(token_usage_total, sub_turn.usage)
+            writer.emit(
+                "sub_output",
+                {
+                    "text": sub_turn.text,
+                    "backend": sub_turn.backend,
+                    "latency_s": sub_turn.latency_s,
+                    "usage": sub_turn.usage,
+                    "error": sub_turn.error,
+                    "step": step,
+                },
+                role="sub",
+                session_id=sub.session_id,
+            )
+
+            decision = parse_sub_search_decision(sub_turn.text)
+            wants_search = (
+                decision is not None
+                and decision.next_action == "SEARCH"
+                and bool(decision.query)
+            )
+
+            if looks_like_report(sub_turn.text) and not wants_search:
+                report = parse_sub_report_native(
+                    sub_turn.text, default_subgoal=subgoal
+                )
+                writer.emit(
+                    "sub_report",
+                    report.to_dict(),
+                    role="sub",
+                    session_id=sub.session_id,
+                )
+                break
+
+            if decision is None:
+                if looks_like_report(sub_turn.text):
+                    report = parse_sub_report_native(
+                        sub_turn.text, default_subgoal=subgoal
+                    )
+                    writer.emit(
+                        "sub_report",
+                        report.to_dict(),
+                        role="sub",
+                        session_id=sub.session_id,
+                    )
+                    break
+                writer.emit(
+                    "sub_parse_error",
+                    {"text": (sub_turn.text or "")[:1000]},
+                    role="sub",
+                    session_id=sub.session_id,
+                )
+                break
+
+            writer.emit(
+                "sub_search_decision",
+                decision.to_dict(),
+                role="sub",
+                session_id=sub.session_id,
+            )
+
+            if decision.next_action == "REPORT" or not decision.query:
+                report = parse_sub_report_native(
+                    sub_turn.text, default_subgoal=subgoal
+                )
+                writer.emit(
+                    "sub_report",
+                    report.to_dict(),
+                    role="sub",
+                    session_id=sub.session_id,
+                )
+                break
+
+            if remaining <= 0:
+                report = parse_sub_report_native(
+                    sub_turn.text, default_subgoal=subgoal
+                )
+                report.status = "FAILED"
+                report.remaining_uncertainty = "tool budget exhausted"
+                writer.emit(
+                    "sub_report",
+                    report.to_dict(),
+                    role="sub",
+                    session_id=sub.session_id,
+                )
+                break
+
+            record = self.bridge.search(decision.query)
+            n_search += 1
+            hits_all.extend(record.hits)
+            tool_payload = self.bridge.model_visible_tool_result(record)
+            writer.emit(
+                "tool_call",
+                {
+                    "name": "search",
+                    "arguments": {"query": decision.query},
+                    "call_id": record.call_id,
+                    "identity_ok": record.identity_ok,
+                },
+                role="sub",
+                session_id=sub.session_id,
+            )
+            writer.emit(
+                "tool_result",
+                tool_payload,
+                role="sub",
+                session_id=sub.session_id,
+            )
+            search_history.append(
+                {
+                    "query": decision.query,
+                    "n_hits": len(record.hits),
+                    "top_docids": [h.get("docid") for h in record.hits[:3]],
+                }
+            )
+            tool_msg = (
+                "Tool result for your last SEARCH (JSON). "
+                "Assess results and emit next SEARCH or REPORT.\n"
+                + dumps_user_json(tool_payload)
+            )
+            writer.emit(
+                "sub_tool_feedback",
+                {"tool_payload": tool_payload},
+                role="sub",
+                session_id=sub.session_id,
+            )
+            assess_turn = sub.run(tool_msg)
+            self._accumulate_usage(token_usage_total, assess_turn.usage)
+            writer.emit(
+                "sub_output",
+                {
+                    "text": assess_turn.text,
+                    "backend": assess_turn.backend,
+                    "latency_s": assess_turn.latency_s,
+                    "usage": assess_turn.usage,
+                    "error": assess_turn.error,
+                    "step": f"{step}.assess",
+                },
+                role="sub",
+                session_id=sub.session_id,
+            )
+
+            assess_dec = parse_sub_search_decision(assess_turn.text)
+            assess_wants_search = (
+                assess_dec is not None
+                and assess_dec.next_action == "SEARCH"
+                and bool(assess_dec.query)
+            )
+            if assess_dec is not None:
+                writer.emit(
+                    "sub_search_decision",
+                    assess_dec.to_dict(),
+                    role="sub",
+                    session_id=sub.session_id,
+                )
+            if looks_like_report(assess_turn.text) and not assess_wants_search:
+                report = parse_sub_report_native(
+                    assess_turn.text, default_subgoal=subgoal
+                )
+                writer.emit(
+                    "sub_report",
+                    report.to_dict(),
+                    role="sub",
+                    session_id=sub.session_id,
+                )
+                break
+            if assess_dec is not None and (
+                assess_dec.next_action == "REPORT" or not assess_dec.query
+            ):
+                report = parse_sub_report_native(
+                    assess_turn.text, default_subgoal=subgoal
+                )
+                writer.emit(
+                    "sub_report",
+                    report.to_dict(),
+                    role="sub",
+                    session_id=sub.session_id,
+                )
+                break
+            # else continue loop; next sub_input will include updated search_history
+
+        return report, n_search, hits_all
+
+    @staticmethod
+    def _accumulate_usage(total: dict[str, int], usage: dict[str, Any]) -> None:
+        if not usage:
+            return
+        for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            if k in usage:
+                total[k] = int(total.get(k, 0)) + int(usage.get(k) or 0)
+
+
+def run_query_id(
+    query_id: str,
+    *,
+    decrypted_jsonl: str = "data/browsecomp_plus_decrypted.jsonl",
+    split: str = "train",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    task = _load_task_by_id(decrypted_jsonl, query_id)
+    runner = NativeMARunner(**kwargs)
+    return runner.run_task(task, split=split)

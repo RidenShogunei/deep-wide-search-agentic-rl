@@ -1,0 +1,208 @@
+# Native Main–Sub Distillation (DeepSeek Harness + MiniMax)
+
+## Why the old Sub SFT is misaligned
+
+Old Sub SFT (`bc/convert_runs_to_sub_sft.py`) reshapes **single-agent** BrowseComp-Plus
+official runs into Main-like goals + Sub tool turns + JSON reports. Problems:
+
+- Queries are not generated under a real Main SPAWN / subgoal delegation.
+- Post-hoc goals need not cause the observed queries.
+- Main/Sub information boundaries may not match deployment.
+- Sub imitates actions without explicit
+  `information_gap → query → evidence assessment → continue/stop` supervision.
+- Reports are not produced for a live Main that must read them and decide.
+- Gold / evidence / answer audit fields were easy to conflate (`gdoc_hit`).
+
+## New data contract
+
+True native loop:
+
+```text
+question → Main SPAWN(subgoal) → isolated Sub session → multi-hop BM25
+        → structured report → Main reads report → ANSWER / SPAWN again
+```
+
+### Main visible
+
+- Question, prior Main history, received Sub reports, budget.
+- Never: gold docs, evidence labels, gold answer.
+
+### Sub visible
+
+- Subgoal, shared question (matches online `multi_agent/sub_agent.py`), own search
+  history, remaining tool budget.
+- Never: answer, gold title/doc, evidence labels, oracle subgoal, Main-only state.
+
+### Structured process (required)
+
+Each Sub search decision stores:
+
+`known_facts`, `information_gap`, `search_intent`, `query`,
+`result_assessment`, `next_action`.
+
+Raw model reasoning (e.g. MiniMax `<think>`) is kept in raw trajectory text when
+present, but training must not rely on it alone.
+
+## Harness + MiniMax integration
+
+| Pin | Version |
+|-----|---------|
+| `deepseek-harness-sdk` | `0.1.1rc1` |
+| `deepseek-harness-runtime-bin` | `0.1.1rc1` |
+| npm `@deepseek-ai/dsh` | `0.1.1-rc.1` |
+
+Recorded in `native_ma/versions.lock.json`.
+
+- MiniMax is OpenAI-compatible (`MINIMAX_BASE_URL`, `MINIMAX_API_KEY`, `MINIMAX_MODEL`).
+- Provider template: `native_ma/harness_config/settings.minimax.yaml.example`.
+- Secrets only via `.env` (see `.env.example`); never commit keys.
+- `AgentSession` creates **isolated** Main/Sub `session_id`s with durable message logs.
+- DeepSeek Harness is initialized when `--use-harness` is set. Against MiniMax via the
+  default `deepseek-official` route, the runtime currently returns
+  `finish_reason=error` / empty text; the session layer **falls back to MiniMax direct**
+  for that turn and logs `harness_empty_fallback`. Pilot defaults to MiniMax-direct
+  sessions for reliability while keeping the same isolation + raw schema.
+- Do **not** copy Harness source into this repo.
+
+## BM25 bridge
+
+- Reuses `BrowseCompPlusTools.from_bm25` (k=5, snip512).
+- `native_ma/bm25_bridge.py` + `native_ma/bm25_cli.py`.
+- Query identity: `query_sent == query_received` (smoke-tested).
+
+## Trajectory layers
+
+1. **Raw** (`*.raw.jsonl`): append-only events (inputs, decisions, tool calls/results,
+   reports, Main follow-ups, metrics). Labels in sidecar `*.labels.json` only.
+2. **Derived** (`derived_sft.jsonl`): Main / Sub-query / evidence-assessment / report
+   SFT with `source_episode_id`, `source_event_id`, `schema_version`, `converter_version`.
+
+## Leakage auditor
+
+`native_ma/audit_leakage.py` checks pre-tool inputs for answer/title/docid injection
+(excluding strings already present in the question), structural label keys, session
+isolation, report provenance, Main consumption after report, and query rewrite.
+
+Metrics are **split fields** (never a mixed `gdoc_hit`):
+
+`gold_doc_hit@k`, `evidence_doc_hit@k`, `abd_hit@k`, `answer_visible@512`,
+`next_hop_evidence_hit`, `report_evidence_retention`, `final_em`.
+
+## How to run
+
+```bash
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate Multi_ScienceWorld
+cd ~/deep-wide-search-agentic-rl
+export JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java))))
+# .env must contain MINIMAX_API_KEY (untracked)
+
+pip install 'deepseek-harness-sdk==0.1.1rc1' -i https://pypi.org/simple/
+
+python scripts/native_ma/smoke_minimax.py
+python scripts/native_ma/smoke_bm25_bridge.py
+python scripts/native_ma/smoke_episode.py
+
+# 3-episode smoke
+python scripts/native_ma/run_pilot.py --n 3 --seed 42 \
+  --out trajectories/native_ma/smoke --no-harness
+
+# ≤20 pilot (train split only)
+python scripts/native_ma/run_pilot.py --n 20 --seed 42 \
+  --out trajectories/native_ma/pilot --no-harness
+
+python scripts/native_ma/report_pilot.py \
+  --traj trajectories/native_ma/pilot \
+  --out outputs/native_ma/pilot_report.json
+```
+
+## Pilot results
+
+Artifacts (gitignored): `outputs/native_ma/pilot_report.json`,
+`trajectories/native_ma/pilot/`, `trajectories/native_ma/smoke/`.
+
+### Stage A (connection)
+
+- MiniMax chat + system + tool calling: **OK** (`MiniMax-M3`, China base URL).
+- BM25 identity (bridge + CLI): **OK**.
+- Harness session init: **OK**; MiniMax via default deepseek route empty/error →
+  automatic MiniMax-direct fallback with durable session logs.
+
+### Stage B (3 smoke episodes, seed=42, ids 5/50/311)
+
+- Isolated Main/Sub sessions: **yes**
+- Live subgoals + multi-hop search + Main consumes reports: **yes**
+- Audit pass rate after calibrated checks: **3/3**
+- Rough means: see `outputs/native_ma/smoke_report.json`
+  (EM ≈ 0.33 on n=3; not a quality target)
+
+### Stage C (20-question pilot, seed=42, train-only)
+
+Command:
+
+```bash
+python scripts/native_ma/run_pilot.py --n 20 --seed 42 \
+  --out trajectories/native_ma/pilot --max-main-rounds 2 \
+  --sub-max-searches 3 --no-harness
+```
+
+| Metric | Value |
+|--------|-------|
+| n | 20 |
+| final_em | **0.65** |
+| gold_doc_hit@k | 0.40 |
+| evidence_doc_hit@k | 0.40 |
+| abd_hit@k | 0.30 |
+| answer_visible@512 | 0.30 |
+| next_hop_evidence_hit | 0.40 |
+| report_evidence_retention | 0.25 |
+| avg_n_search | 3.55 |
+| avg_main_rounds | 1.95 |
+| avg_sub_sessions | 1.70 |
+| token prompt / completion | 966481 / 150466 |
+| leakage audit pass | **20/20 (100%)** |
+| derived SFT samples | 176 (main 39, query 116, report 20, assess 1) |
+
+Failure-type tags (example episode ids in report):
+
+- `sub_no_report` — e.g. `0e0f2745-b5e6-41ad-9c9e-11ac0d73269d`
+- `main_no_answer` — e.g. `1edafefb-61d2-4061-a809-ba4cba9b6b36`
+- `wrong_answer` — e.g. `56605c77-d08e-4d81-8ee1-d19c7d6cb757`
+
+Note: some episodes still EM=1 with early `failure_type` tags or `n_search=0`
+(Main answered from prior/report without further search). Tags are diagnostic, not
+exclusive of EM; refine tagging before full collection filters.
+
+## Known issues
+
+1. Harness `deepseek-official` + MiniMax model id does not yet yield non-empty
+   completions; need a validated `llm-pi-ai` cordis composition for full Harness-native
+   tool loops, or keep MiniMax-direct + isolated sessions (current pilot path).
+2. MiniMax returns visible `<think>` reasoning in `content`; stored in raw text.
+3. Tokenizer load for snip512 requires local HF cache / `HF_HUB_OFFLINE=1`.
+4. API cost estimate field is reserved (`null`) until pricing is wired.
+5. `failure_type` can be set mid-episode and not cleared on later recovery; do not
+   use it alone for filtering.
+6. `sub_evidence_assessment_sft` yield is low (model often omits `result_assessment`).
+
+## Full collection recommendation
+
+**Not yet for full train-split collection.** Protocol + leakage isolation look solid
+(20/20 audit). Before scaling:
+
+- Fix / clarify `failure_type` and filter episodes with `n_search=0` if the goal is
+  search-process supervision,
+- Raise structured `result_assessment` compliance in Sub prompts,
+- Optional: land a working Harness `llm-pi-ai` MiniMax route,
+
+then scale. Do not train large SFT/RL in this phase.
+
+## Future controlled arms (not run here)
+
+| Arm | Data |
+|-----|------|
+| Old-SFT | Single-agent split demos |
+| Native-MA | Native trajectories, behavior outputs only |
+| Native-MA-Process | + gap / intent / assessment / stop supervision |
+
+Keep base model, sample size, steps, and eval set matched; SFT first, then GRPO.

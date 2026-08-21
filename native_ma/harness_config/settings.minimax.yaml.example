@@ -1,0 +1,26 @@
+# Example DeepSeek Harness / pi-ai custom provider for MiniMax.
+# Copy into $DSH_HOME/settings.yaml under llm-pi-ai.providers when using Web UI.
+# Secrets must come from environment variables — never hardcode keys.
+
+llm-pi-ai:
+  providers:
+    minimax:
+      displayName: MiniMax
+      apiKeyEnv: MINIMAX_API_KEY
+      api: openai-completions
+      # International: https://api.minimax.io/v1
+      # China:        https://api.minimaxi.com/v1
+      baseURL: https://api.minimaxi.com/v1
+      # Only set compat switches after a real compatibility error.
+      # compat:
+      #   supportsDeveloperRole: false
+      #   maxTokensField: max_tokens
+      models:
+        - id: MiniMax-M3
+          name: MiniMax-M3
+          contextWindow: 204800
+          maxTokens: 8192
+        - id: MiniMax-M2.5
+          name: MiniMax-M2.5
+          contextWindow: 204800
+          maxTokens: 8192

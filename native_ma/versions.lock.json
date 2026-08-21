@@ -1,0 +1,9 @@
+{
+  "deepseek_harness_sdk": "0.1.1rc1",
+  "deepseek_harness_runtime_bin": "0.1.1rc1",
+  "npm_dsh": "0.1.1-rc.1",
+  "harness_docs_ref": "https://github.com/deepseek-ai/deepseek-harness",
+  "providers_doc": "https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md",
+  "pinned_at": "2026-08-21",
+  "notes": "Developer preview: pin exact SDK/runtime versions; do not auto-upgrade."
+}

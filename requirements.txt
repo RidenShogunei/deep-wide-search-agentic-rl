@@ -12,9 +12,14 @@ pyyaml>=6.0
 tqdm>=4.66.0
 pydantic>=2.0.0
 requests>=2.31.0
+python-dotenv>=1.0.0
 
 # BrowseComp-Plus BM25 (needs JDK)
 pyserini>=0.44.0
+
+# Native MA distillation (pin exactly; install from pypi.org if mirrors lag)
+# pip install 'deepseek-harness-sdk==0.1.1rc1' -i https://pypi.org/simple/
+deepseek-harness-sdk==0.1.1rc1
 
 # GRPO operators (advantage + policy loss)
 # If PyPI lags: pip install -e git+https://github.com/volcengine/verl.git#egg=verl

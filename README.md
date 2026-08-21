@@ -131,13 +131,19 @@ scripts/smoke_rollout.py # env/tools check
 scripts/run_multi_agent_episode.py
 bc/                      # teacher + LoRA SFT
 multi_agent/             # Main/Sub wrapper, DualLoRA, trajectories
+native_ma/               # native Main–Sub distillation (Harness + MiniMax)
+scripts/native_ma/       # smoke / pilot / report
 rl/                      # workers, AlternatingTrainer, veRL GRPO, eval
 envs/browsecomp_plus/    # frozen BrowseComp-Plus adapter (do not rewrite core)
-configs/                 # bc_*, exp_*, train_grpo_*, multi_agent
+configs/                 # bc_*, exp_*, train_grpo_*, multi_agent, native_ma_*
 third_party/BrowseComp-Plus/
 ```
 
 Artifacts (`data/`, `indexes/`, `checkpoints/`, `trajectories/`, `outputs/`) are gitignored.
+
+**Native multi-agent distillation (research):** see
+[`docs/native_multiagent_distillation.md`](docs/native_multiagent_distillation.md).
+Does not replace the old `bc/convert_runs_*` pipeline.
 
 ---
 
