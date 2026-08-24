@@ -1,4 +1,4 @@
-"""Native Main–Sub episode runner with isolated sessions + BM25 bridge."""
+"""Native Main–Sub episode runner (Harness spawn + BM25 bridge)."""
 
 from __future__ import annotations
 
@@ -14,14 +14,43 @@ os.environ.setdefault("OPENAI_API_KEY", "sk-dummy")
 from envs.browsecomp_plus.evaluator import BrowseCompPlusEvaluator
 from native_ma import PROMPT_SCHEMA_VERSION, SCHEMA_VERSION
 from native_ma.bm25_bridge import BM25Bridge
-from native_ma.harness_sessions import make_main_session, make_sub_session
+from native_ma.harness_sessions import SPAWN_CORDIS, make_main_session, make_sub_session
+from native_ma.harness_runtime import HarnessEpisodeRuntime
+from multi_agent.search_state import (
+    empty_search_state,
+    enforce_query_policy,
+    merge_search_state,
+)
 from native_ma.protocol import (
+    EvidenceItem,
+    MainActionNative,
+    MainBudget,
+    ResultAssessment,
+    SubReportNative,
+    SubSearchDecision,
+    best_span_from_reports,
     dumps_user_json,
+    looks_like_reasoning_leak,
+    looks_like_json_subgoal,
+    looks_like_invalid_main_answer,
+    looks_like_uncertainty_prose,
+    MAX_MAIN_ANSWER_CHARS,
+    extract_subgoal_from_json_blob,
+    fallback_main_subgoal,
+    main_observation_report_entry,
+    report_is_usable_for_main,
+    report_is_grounded_for_main,
+    sanitize_report_against_snippets,
     looks_like_report,
     main_observation_payload,
     parse_main_action_native,
     parse_sub_report_native,
     parse_sub_search_decision,
+    strip_think_blocks,
+    reports_have_substantive_conclusion,
+    report_has_substantive_conclusion,
+    SUB_REPORT_TOOL_TAIL,
+    SUB_USER_HINT,
     sub_observation_payload,
 )
 from native_ma.trajectory import RawTrajectoryWriter
@@ -71,6 +100,22 @@ def _answer_in_text(answer: str, text: str) -> bool:
     return ans.lower() in (text or "").lower()
 
 
+def _obs_search_state(
+    state: dict[str, Any] | None,
+    *,
+    with_constraints: bool = True,
+) -> dict[str, Any]:
+    """Compact search_state slice for model-visible observations."""
+    state = state or {}
+    out: dict[str, Any] = {
+        "phase": state.get("phase"),
+        "hypotheses": list(state.get("hypotheses") or [])[:5],
+    }
+    if with_constraints:
+        out["unknown_constraints"] = list(state.get("unknown_constraints") or [])[:4]
+    return out
+
+
 class NativeMARunner:
     def __init__(
         self,
@@ -79,11 +124,14 @@ class NativeMARunner:
         trajectory_dir: str = "trajectories/native_ma",
         session_root: str = "trajectories/native_ma/sessions",
         max_main_rounds: int = 3,
-        sub_max_searches: int = 4,
+        sub_max_searches: int = 5,
         k: int = 5,
         snippet_max_tokens: int = 512,
-        share_question_with_sub: bool = True,
+        share_question_with_sub: bool = False,
+        main_reset_harness_each_round: bool = True,
         prefer_harness: bool = True,
+        allow_direct_fallback: bool = True,
+        cordis_path: str | Path | None = None,
         model: str | None = None,
     ):
         self.bridge = BM25Bridge.from_index(
@@ -94,7 +142,10 @@ class NativeMARunner:
         self.max_main_rounds = max_main_rounds
         self.sub_max_searches = sub_max_searches
         self.share_question_with_sub = share_question_with_sub
+        self.main_reset_harness_each_round = main_reset_harness_each_round
         self.prefer_harness = prefer_harness
+        self.allow_direct_fallback = allow_direct_fallback
+        self.cordis_path = Path(cordis_path) if cordis_path else None
         self.model = model
         self.evaluator = BrowseCompPlusEvaluator(mode="exact_match")
         self.versions = load_versions_lock()
@@ -107,6 +158,8 @@ class NativeMARunner:
         evidence_ids = _doc_ids(task.get("evidence_docs"))
 
         episode_id = str(uuid.uuid4())
+        spawn_cordis = self.cordis_path or SPAWN_CORDIS
+        harness_mode = "spawn_b" if self.prefer_harness else "direct"
         writer = RawTrajectoryWriter(
             self.trajectory_dir,
             episode_id=episode_id,
@@ -119,6 +172,11 @@ class NativeMARunner:
                 "prompt_schema_version": PROMPT_SCHEMA_VERSION,
                 "schema_version": SCHEMA_VERSION,
                 "prefer_harness": self.prefer_harness,
+                "allow_direct_fallback": self.allow_direct_fallback,
+                "harness_mode": harness_mode,
+                "main_reset_harness_each_round": self.main_reset_harness_each_round,
+                "share_question_with_sub": self.share_question_with_sub,
+                "cordis_path": str(spawn_cordis) if self.prefer_harness else None,
             },
         )
         writer.write_labels(
@@ -131,14 +189,33 @@ class NativeMARunner:
             }
         )
 
-        main = make_main_session(
-            self.session_root / episode_id,
-            prefer_harness=self.prefer_harness,
-            model=self.model,
-        )
+        harness_rt: HarnessEpisodeRuntime | None = None
+        if self.prefer_harness:
+            harness_rt = HarnessEpisodeRuntime(
+                self.session_root / episode_id,
+                model=self.model,
+                allow_direct_fallback=self.allow_direct_fallback,
+                cordis_path=spawn_cordis,
+            )
+            main = harness_rt.create_main_session()
+        else:
+            # Debug/ablation only: MiniMax-direct, no Harness subprocess.
+            main = make_main_session(
+                self.session_root / episode_id,
+                prefer_harness=False,
+                allow_direct_fallback=True,
+                model=self.model,
+                harness_mode="direct",
+            )
         writer.emit(
             "session_created",
-            {"role": "main", "session_id": main.session_id, "backend": main.backend},
+            {
+                "role": "main",
+                "session_id": main.session_id,
+                "backend": main.backend,
+                "harness_mode": main.harness_mode,
+                "parent_session_id": main.parent_session_id,
+            },
             role="main",
             session_id=main.session_id,
         )
@@ -156,8 +233,8 @@ class NativeMARunner:
         }
         t_episode0 = time.time()
         answered_by_main_action = False
-        saw_main_answer_action = False
         episode_calls_start = len(self.bridge.calls)
+        search_state = empty_search_state(question)
 
         try:
             for round_id in range(self.max_main_rounds):
@@ -168,10 +245,11 @@ class NativeMARunner:
                     budget=max(0, self.sub_max_searches),
                     round_id=round_id,
                 )
+                obs["search_state"] = _obs_search_state(search_state)
                 user = (
                     "BrowseComp-Plus planner observation (JSON).\n"
-                    "If SPAWN: give one focused retrieval subgoal.\n"
-                    "If ANSWER: give a succinct Exact-Answer-like span only.\n"
+                    "Follow the few-shot: SPAWN one focused subgoal per turn; "
+                    "ANSWER by copying a short span from Sub claims/evidence quotes.\n"
                     "Output one JSON action only.\n"
                     + dumps_user_json(obs)
                 )
@@ -201,17 +279,17 @@ class NativeMARunner:
                     session_id=main.session_id,
                 )
                 action = parse_main_action_native(turn.text)
+
                 # Guard: first turn without reports cannot ANSWER.
                 if action.act_type == "ANSWER" and not reports_for_main:
-                    from native_ma.protocol import MainActionNative, MainBudget
-
+                    fallback_sg = strip_think_blocks(action.answer)[:200]
+                    if looks_like_invalid_main_answer(fallback_sg):
+                        fallback_sg = fallback_main_subgoal(
+                            question, search_state, raw_text=turn.text
+                        )
                     action = MainActionNative(
                         act_type="SPAWN",
-                        subgoal=(
-                            action.answer[:200]
-                            if action.answer
-                            else f"Gather evidence for: {question[:180]}"
-                        ),
+                        subgoal=fallback_sg,
                         search_scope="corpus search",
                         expected_return="supported facts with docids",
                         budget=MainBudget(max_search_calls=self.sub_max_searches),
@@ -222,6 +300,92 @@ class NativeMARunner:
                         role="main",
                         session_id=main.session_id,
                     )
+                # Guard: SPAWN subgoal must not be raw think / JSON blob / empty.
+                if action.act_type == "SPAWN" and (
+                    not (action.subgoal or "").strip()
+                    or looks_like_reasoning_leak(action.subgoal)
+                    or looks_like_json_subgoal(action.subgoal)
+                ):
+                    cleaned = extract_subgoal_from_json_blob(action.subgoal) or extract_subgoal_from_json_blob(
+                        turn.text
+                    )
+                    action = MainActionNative(
+                        act_type="SPAWN",
+                        subgoal=(
+                            cleaned
+                            if cleaned
+                            else fallback_main_subgoal(
+                                question, search_state, raw_text=turn.text
+                            )
+                        ),
+                        search_scope=action.search_scope or "corpus search",
+                        expected_return=action.expected_return
+                        or "candidate entities + evidence",
+                        budget=action.budget,
+                    )
+                    writer.emit(
+                        "main_guard_clean_subgoal",
+                        {**action.to_dict(), "reason": "reasoning_or_json_subgoal"},
+                        role="main",
+                        session_id=main.session_id,
+                    )
+                # Guard: ANSWER must be a short span, not Sub JSON / reasoning.
+                if action.act_type == "ANSWER" and looks_like_invalid_main_answer(
+                    action.answer
+                ):
+                    repaired = best_span_from_reports(reports_for_main)
+                    writer.emit(
+                        "main_guard_clean_answer",
+                        {
+                            "original": (action.answer or "")[:300],
+                            "repaired": repaired,
+                            "reason": "json_or_sub_protocol_answer",
+                        },
+                        role="main",
+                        session_id=main.session_id,
+                    )
+                    action = MainActionNative(
+                        act_type="ANSWER",
+                        answer=repaired,
+                        budget=MainBudget(max_search_calls=0),
+                    )
+                # Guard: ANSWER requires at least one Sub report with finding/claims.
+                if (
+                    action.act_type == "ANSWER"
+                    and reports_for_main
+                    and not reports_have_substantive_conclusion(reports_for_main)
+                ):
+                    if round_id < self.max_main_rounds - 1:
+                        action = MainActionNative(
+                            act_type="SPAWN",
+                            subgoal=fallback_main_subgoal(
+                                question, search_state, raw_text=turn.text
+                            ),
+                            search_scope="corpus search",
+                            expected_return=(
+                                "answer_or_finding + claims with docids from snippets"
+                            ),
+                            budget=MainBudget(max_search_calls=self.sub_max_searches),
+                        )
+                        writer.emit(
+                            "main_guard_force_spawn",
+                            {
+                                **action.to_dict(),
+                                "reason": "answer_without_substantive_report",
+                            },
+                            role="main",
+                            session_id=main.session_id,
+                        )
+                    else:
+                        writer.emit(
+                            "main_guard_weak_reports",
+                            {
+                                "reason": "answer_without_substantive_report",
+                                "last_round": True,
+                            },
+                            role="main",
+                            session_id=main.session_id,
+                        )
                 writer.emit(
                     "main_decision",
                     action.to_dict(),
@@ -230,88 +394,31 @@ class NativeMARunner:
                 )
 
                 if action.act_type == "ANSWER":
-                    final_answer = action.answer
+                    final_answer = self._clean_final_answer(
+                        action.answer, reports_for_main
+                    )
                     answered_by_main_action = True
-                    saw_main_answer_action = True
                     break
 
-                # Last planner round with reports already in hand: prefer ANSWER
-                # over another SPAWN so episodes close with a Main decision.
-                if (
-                    round_id >= self.max_main_rounds - 1
-                    and reports_for_main
-                    and action.act_type == "SPAWN"
-                ):
-                    from native_ma.protocol import MainActionNative, MainBudget
-
-                    last = reports_for_main[-1].get("report") or {}
-                    guess = str(
-                        last.get("answer_or_finding")
-                        or (last.get("claims") or [""])[0]
-                        or ""
-                    ).strip()
-                    # Ask Main once more explicitly to ANSWER.
-                    force_user = (
-                        "Budget exhausted. You MUST ANSWER now using Sub reports only. "
-                        "Output {\"act_type\":\"ANSWER\",\"answer\":\"<succinct Exact Answer span>\"}. "
-                        "Prefer a concrete name/title/number from claims/evidence; "
-                        "avoid long explanations.\n"
-                        + dumps_user_json(
-                            main_observation_payload(
-                                question=question,
-                                reports=reports_for_main,
-                                budget=0,
-                                round_id=round_id,
-                            )
-                        )
-                    )
-                    writer.emit(
-                        "main_input",
-                        {"observation": {"force_answer": True}, "step": "final"},
-                        role="main",
-                        session_id=main.session_id,
-                    )
-                    force_turn = main.run(force_user)
-                    self._accumulate_usage(token_usage_total, force_turn.usage)
-                    writer.emit(
-                        "main_output",
-                        {
-                            "text": force_turn.text,
-                            "backend": force_turn.backend,
-                            "latency_s": force_turn.latency_s,
-                            "usage": force_turn.usage,
-                            "error": force_turn.error,
-                            "step": "final_force_answer",
-                        },
-                        role="main",
-                        session_id=main.session_id,
-                    )
-                    force_act = parse_main_action_native(force_turn.text)
-                    if force_act.act_type != "ANSWER" or not force_act.answer.strip():
-                        force_act = MainActionNative(
-                            act_type="ANSWER",
-                            answer=guess or "unknown",
-                            budget=MainBudget(max_search_calls=0),
-                        )
-                    writer.emit(
-                        "main_decision",
-                        {**force_act.to_dict(), "forced_final_answer": True},
-                        role="main",
-                        session_id=main.session_id,
-                    )
-                    final_answer = force_act.answer
-                    answered_by_main_action = True
-                    saw_main_answer_action = True
-                    break
-
+                # Still run SPAWN on the last planner round so the second hop
+                # can execute; force ANSWER only after that Sub returns.
                 n_sub_sessions += 1
                 sub_budget = int(action.budget.max_search_calls or self.sub_max_searches)
                 sub_budget = max(1, min(sub_budget, self.sub_max_searches))
-                sub = make_sub_session(
-                    self.session_root / episode_id,
-                    prefer_harness=self.prefer_harness,
-                    model=self.model,
-                )
+                if harness_rt is not None:
+                    sub = harness_rt.spawn_sub_session(
+                        parent_session_id=main.session_id,
+                        subgoal=action.subgoal,
+                    )
+                else:
+                    sub = make_sub_session(
+                        self.session_root / episode_id,
+                        prefer_harness=False,
+                        allow_direct_fallback=True,
+                        model=self.model,
+                        harness_mode="direct",
+                        parent_session_id=main.session_id,
+                    )
                 writer.emit(
                     "session_created",
                     {
@@ -319,54 +426,101 @@ class NativeMARunner:
                         "session_id": sub.session_id,
                         "backend": sub.backend,
                         "subgoal": action.subgoal,
+                        "harness_mode": sub.harness_mode,
+                        "parent_session_id": sub.parent_session_id,
+                        "spawn_seq": sub.spawn_seq,
                     },
                     role="sub",
                     session_id=sub.session_id,
                 )
 
-                report, n_search_delta, hits = self._run_sub(
+                report, n_search_delta, hits, sub_snippet_corpus = self._run_sub(
                     sub=sub,
                     writer=writer,
                     subgoal=action.subgoal,
                     question=question,
                     sub_budget=sub_budget,
                     token_usage_total=token_usage_total,
+                    search_state=search_state,
                 )
                 n_search += n_search_delta
                 all_hits.extend(hits)
                 sub.close()
 
                 if report is None:
-                    from native_ma.protocol import SubReportNative
-
                     report = SubReportNative(
                         subgoal=action.subgoal,
                         status="FAILED",
                         remaining_uncertainty="no report produced",
                     )
 
-                report_event_payload = {
-                    "report": report.to_dict(),
-                    "legacy": report.to_legacy_dict(),
-                    "from_sub_session": sub.session_id,
-                    "subgoal": action.subgoal,
-                }
+                report_event_payload = main_observation_report_entry(
+                    report,
+                    from_sub_session=sub.session_id,
+                    subgoal=action.subgoal,
+                    snippet_corpus=sub_snippet_corpus,
+                )
                 reports_for_main.append(report_event_payload)
+                if report_is_usable_for_main(report):
+                    search_state = merge_search_state(
+                        search_state,
+                        report=report.to_legacy_dict(),
+                        question=question,
+                    )
                 writer.emit(
                     "main_received_report",
-                    report_event_payload,
+                    {
+                        **report_event_payload,
+                        "search_state": _obs_search_state(
+                            search_state, with_constraints=False
+                        ),
+                    },
                     role="main",
                     session_id=main.session_id,
                 )
+
+                will_force_answer = (
+                    round_id >= self.max_main_rounds - 1
+                    and not answered_by_main_action
+                )
+                # Reset Main harness between planning turns; skip when force-answer
+                # follows immediately (that path resets once with reason=force_answer).
+                if self.main_reset_harness_each_round and not will_force_answer:
+                    harness_sid = main.reset_conversation(reason="post_spawn_report")
+                    writer.emit(
+                        "main_harness_reset",
+                        {
+                            "reason": "post_spawn_report",
+                            "harness_epoch": main._harness_epoch,
+                            "harness_session_id": harness_sid,
+                            "n_reports": len(reports_for_main),
+                            "n_history_summary": max(0, len(reports_for_main) - 1),
+                        },
+                        role="main",
+                        session_id=main.session_id,
+                    )
+
+                if will_force_answer:
+                    final_answer = self._force_main_answer(
+                        main=main,
+                        writer=writer,
+                        token_usage_total=token_usage_total,
+                        question=question,
+                        reports_for_main=reports_for_main,
+                        round_id=round_id,
+                        search_state=search_state,
+                    )
+                    answered_by_main_action = True
+                    break
             else:
-                if reports_for_main and not saw_main_answer_action:
-                    last = reports_for_main[-1]["report"]
-                    final_answer = str(
-                        last.get("answer_or_finding")
-                        or (last.get("claims") or [""])[0]
+                if reports_for_main and not answered_by_main_action:
+                    final_answer = self._clean_final_answer(
+                        best_span_from_reports(reports_for_main), reports_for_main
                     )
         finally:
             main.close()
+            if harness_rt is not None:
+                harness_rt.close()
 
         resp_for_eval = f"Exact Answer: {final_answer}"
         ev = self.evaluator.evaluate(question, resp_for_eval, gold_answer)
@@ -380,7 +534,7 @@ class NativeMARunner:
             1.0 if (evidence_ids and (evidence_ids & retrieved_ids)) else 0.0
         )
         abd_hit = 1.0 if _answer_in_text(gold_answer, snippet_blob) else 0.0
-        answer_visible = 1.0 if _answer_in_text(gold_answer, snippet_blob) else 0.0
+        answer_visible = abd_hit  # same check; kept for report schema compatibility
         report_retention = 1.0 if _answer_in_text(gold_answer, report_blob) else 0.0
         next_hop_evidence_hit = 0.0
         ep_calls = self.bridge.calls[episode_calls_start:]
@@ -451,15 +605,20 @@ class NativeMARunner:
         question: str,
         sub_budget: int,
         token_usage_total: dict[str, int],
+        search_state: dict[str, Any] | None = None,
     ):
         search_history: list[dict[str, Any]] = []
         hits_all: list[dict[str, Any]] = []
+        snippet_corpus_parts: list[str] = []
         n_search = 0
         report = None
         max_steps = sub_budget * 2 + 2
+        local_state = dict(search_state or empty_search_state(question))
+        known_facts_accum: list[str] = []
 
         for step in range(max_steps):
             remaining = max(0, sub_budget - n_search)
+            parse_retried = False
             sub_obs = sub_observation_payload(
                 subgoal=subgoal,
                 question=question,
@@ -467,13 +626,18 @@ class NativeMARunner:
                 search_history=search_history,
                 share_question=self.share_question_with_sub,
             )
+            sub_obs["search_state"] = _obs_search_state(
+                local_state, with_constraints=False
+            )
+            sub_obs["known_facts"] = known_facts_accum[:8]
             prompt = (
                 "BrowseComp-Plus Sub observation (JSON).\n"
-                "Use short keyword queries; extract short claims + docids from snippets.\n"
-                "Emit SEARCH decision or REPORT JSON "
-                "(REPORT must include non-empty claims/evidence when possible).\n"
+                + SUB_USER_HINT
+                + "\nEmit SEARCH decision JSON (3-8 keyword query) or final REPORT JSON.\n"
                 if step == 0
-                else "Continue deep research. Prefer a new short keyword query if prior hits were weak.\n"
+                else "Continue deep research. "
+                + SUB_USER_HINT
+                + "\nIf prior hits were weak, SEARCH again with a new angle or named entity.\n"
                 "Emit next SEARCH decision or final REPORT JSON.\n"
             ) + dumps_user_json(sub_obs)
             writer.emit(
@@ -499,6 +663,39 @@ class NativeMARunner:
             )
 
             decision = parse_sub_search_decision(sub_turn.text)
+            if decision is None and n_search == 0 and remaining > 0 and not parse_retried:
+                retry_msg = (
+                    "Invalid: reply was not valid JSON. Output ONLY one JSON object "
+                    '(no thinking tags, no markdown): '
+                    '{"known_facts":[],"information_gap":"...","search_intent":"explore",'
+                    '"query":"<3-8 keywords>","next_action":"SEARCH"}'
+                )
+                writer.emit(
+                    "sub_json_retry",
+                    {"reason": "parse_error_before_search"},
+                    role="sub",
+                    session_id=sub.session_id,
+                )
+                retry_turn = sub.run(retry_msg)
+                parse_retried = True
+                self._accumulate_usage(token_usage_total, retry_turn.usage)
+                writer.emit(
+                    "sub_output",
+                    {
+                        "text": retry_turn.text,
+                        "backend": retry_turn.backend,
+                        "latency_s": retry_turn.latency_s,
+                        "usage": retry_turn.usage,
+                        "error": retry_turn.error,
+                        "step": f"{step}.json_retry",
+                    },
+                    role="sub",
+                    session_id=sub.session_id,
+                )
+                decision = parse_sub_search_decision(retry_turn.text)
+                if decision is not None:
+                    sub_turn = retry_turn
+
             wants_search = (
                 decision is not None
                 and decision.next_action == "SEARCH"
@@ -506,20 +703,40 @@ class NativeMARunner:
             )
 
             if looks_like_report(sub_turn.text) and not wants_search:
-                report = self._finalize_sub_report(
-                    sub=sub,
-                    writer=writer,
-                    token_usage_total=token_usage_total,
-                    text=sub_turn.text,
-                    subgoal=subgoal,
-                    assess_dec=decision,
-                    search_history=search_history,
-                    step=f"{step}.early_report",
-                )
-                break
+                # Force at least one SEARCH when budget remains.
+                if n_search == 0 and remaining > 0:
+                    writer.emit(
+                        "sub_guard_force_search",
+                        {"reason": "report_before_any_search"},
+                        role="sub",
+                        session_id=sub.session_id,
+                    )
+                    decision = SubSearchDecision(
+                        known_facts=[],
+                        information_gap="need corpus evidence before report",
+                        search_intent="explore distinctive keywords",
+                        query=self._fallback_query(subgoal, question, local_state),
+                        next_action="SEARCH",
+                    )
+                    wants_search = True
+                else:
+                    report = self._finalize_sub_report(
+                        sub=sub,
+                        writer=writer,
+                        token_usage_total=token_usage_total,
+                        text=sub_turn.text,
+                        subgoal=subgoal,
+                        assess_dec=decision,
+                        search_history=search_history,
+                        snippet_corpus="\n".join(snippet_corpus_parts),
+                        step=f"{step}.early_report",
+                    )
+                    break
 
             if decision is None:
-                if looks_like_report(sub_turn.text):
+                if looks_like_report(sub_turn.text) and not (
+                    n_search == 0 and remaining > 0
+                ):
                     report = self._finalize_sub_report(
                         sub=sub,
                         writer=writer,
@@ -528,16 +745,57 @@ class NativeMARunner:
                         subgoal=subgoal,
                         assess_dec=None,
                         search_history=search_history,
+                        snippet_corpus="\n".join(snippet_corpus_parts),
                         step=f"{step}.early_report",
                     )
                     break
-                writer.emit(
-                    "sub_parse_error",
-                    {"text": (sub_turn.text or "")[:1000]},
-                    role="sub",
-                    session_id=sub.session_id,
+                if n_search == 0 and remaining > 0:
+                    decision = SubSearchDecision(
+                        known_facts=[],
+                        information_gap="parse failed; still need search",
+                        search_intent="fallback keyword explore",
+                        query=self._fallback_query(subgoal, question, local_state),
+                        next_action="SEARCH",
+                    )
+                    writer.emit(
+                        "sub_guard_force_search",
+                        {"reason": "parse_error_before_search"},
+                        role="sub",
+                        session_id=sub.session_id,
+                    )
+                else:
+                    writer.emit(
+                        "sub_parse_error",
+                        {"text": (sub_turn.text or "")[:1000]},
+                        role="sub",
+                        session_id=sub.session_id,
+                    )
+                    break
+
+            # Apply soft query policy (compress verbatim goals; no hypothesis prepend).
+            if decision is not None and decision.next_action == "SEARCH":
+                rewritten, note = enforce_query_policy(
+                    decision.query,
+                    goal=subgoal,
+                    question=question,
+                    search_state=local_state,
+                    prepend_hypothesis=False,
                 )
-                break
+                if not rewritten.strip():
+                    rewritten = self._fallback_query(subgoal, question, local_state)
+                    note = (note + "+" if note else "") + "empty_to_fallback"
+                if rewritten != decision.query or note:
+                    writer.emit(
+                        "sub_query_rewrite",
+                        {
+                            "original": decision.query,
+                            "rewritten": rewritten,
+                            "note": note,
+                        },
+                        role="sub",
+                        session_id=sub.session_id,
+                    )
+                    decision.query = rewritten
 
             writer.emit(
                 "sub_search_decision",
@@ -547,17 +805,30 @@ class NativeMARunner:
             )
 
             if decision.next_action == "REPORT" or not decision.query:
-                report = self._finalize_sub_report(
-                    sub=sub,
-                    writer=writer,
-                    token_usage_total=token_usage_total,
-                    text=sub_turn.text,
-                    subgoal=subgoal,
-                    assess_dec=decision,
-                    search_history=search_history,
-                    step=f"{step}.early_report",
-                )
-                break
+                if n_search == 0 and remaining > 0:
+                    decision.next_action = "SEARCH"
+                    decision.query = self._fallback_query(
+                        subgoal, question, local_state
+                    )
+                    writer.emit(
+                        "sub_guard_force_search",
+                        {"reason": "report_with_zero_searches", "query": decision.query},
+                        role="sub",
+                        session_id=sub.session_id,
+                    )
+                else:
+                    report = self._finalize_sub_report(
+                        sub=sub,
+                        writer=writer,
+                        token_usage_total=token_usage_total,
+                        text=sub_turn.text,
+                        subgoal=subgoal,
+                        assess_dec=decision,
+                        search_history=search_history,
+                        snippet_corpus="\n".join(snippet_corpus_parts),
+                        step=f"{step}.early_report",
+                    )
+                    break
 
             if remaining <= 0:
                 report = parse_sub_report_native(
@@ -576,6 +847,10 @@ class NativeMARunner:
             record = self.bridge.search(decision.query)
             n_search += 1
             hits_all.extend(record.hits)
+            for h in record.hits:
+                sn = str(h.get("snippet") or "")
+                if sn:
+                    snippet_corpus_parts.append(sn)
             tool_payload = self.bridge.model_visible_tool_result(record)
             writer.emit(
                 "tool_call",
@@ -603,11 +878,14 @@ class NativeMARunner:
             )
             tool_msg = (
                 "Tool result for your last SEARCH (JSON).\n"
-                "Extract any usable short facts and docids from snippets.\n"
-                "You MUST reply with one JSON object that includes "
-                "result_assessment={useful,new_facts,remaining_gap} and "
-                "next_action=SEARCH|REPORT. If SEARCH, use a NEW short keyword query.\n"
-                "If REPORT, fill answer_or_finding + claims + evidence quotes + sources.\n"
+                + SUB_USER_HINT
+                + "\nExtract short facts and docids from snippets.\n"
+                "Reply with ONE JSON object: result_assessment={useful,new_facts,remaining_gap} "
+                "and next_action=SEARCH|REPORT.\n"
+                "If useful=false and budget remains, you MUST SEARCH again (new 3-8 word query).\n"
+                "If REPORT: you MUST fill answer_or_finding AND claims (evidence-only is invalid).\n"
+                + SUB_REPORT_TOOL_TAIL
+                + "\n"
                 + dumps_user_json(tool_payload)
             )
             writer.emit(
@@ -644,6 +922,27 @@ class NativeMARunner:
                 and assess_dec.next_action == "SEARCH"
                 and bool(assess_dec.query)
             )
+            if assess_dec is not None and assess_wants_search:
+                rewritten, note = enforce_query_policy(
+                    assess_dec.query,
+                    goal=subgoal,
+                    question=question,
+                    search_state=local_state,
+                    prepend_hypothesis=False,
+                )
+                if rewritten != assess_dec.query or note:
+                    writer.emit(
+                        "sub_query_rewrite",
+                        {
+                            "original": assess_dec.query,
+                            "rewritten": rewritten,
+                            "note": note,
+                            "phase": "assess",
+                        },
+                        role="sub",
+                        session_id=sub.session_id,
+                    )
+                    assess_dec.query = rewritten
             if assess_dec is not None:
                 payload = assess_dec.to_dict()
                 if assess_retried:
@@ -654,7 +953,35 @@ class NativeMARunner:
                     role="sub",
                     session_id=sub.session_id,
                 )
+                # Carry new_facts into hypotheses for the next loop turn.
+                if assess_dec.result_assessment is not None:
+                    ra = assess_dec.result_assessment
+                    for fact in list(ra.new_facts or []) + list(assess_dec.known_facts or []):
+                        s = str(fact).strip()
+                        if s and s not in known_facts_accum:
+                            known_facts_accum.append(s)
+                    if search_history:
+                        search_history[-1]["new_facts"] = list(ra.new_facts or [])[:5]
+                        search_history[-1]["useful"] = bool(ra.useful)
+                    local_state = merge_search_state(
+                        local_state,
+                        report={
+                            "claims": list(ra.new_facts or [])
+                            + list(assess_dec.known_facts or [])
+                        },
+                        question=question,
+                    )
             if looks_like_report(assess_text) and not assess_wants_search:
+                if self._premature_report_after_weak_hits(
+                    assess_dec, n_search=n_search, sub_budget=sub_budget
+                ):
+                    writer.emit(
+                        "sub_guard_force_search",
+                        {"reason": "premature_report_after_weak_hits"},
+                        role="sub",
+                        session_id=sub.session_id,
+                    )
+                    continue
                 report = self._finalize_sub_report(
                     sub=sub,
                     writer=writer,
@@ -663,12 +990,23 @@ class NativeMARunner:
                     subgoal=subgoal,
                     assess_dec=assess_dec,
                     search_history=search_history,
+                    snippet_corpus="\n".join(snippet_corpus_parts),
                     step=f"{step}.report",
                 )
                 break
             if assess_dec is not None and (
                 assess_dec.next_action == "REPORT" or not assess_dec.query
             ):
+                if self._premature_report_after_weak_hits(
+                    assess_dec, n_search=n_search, sub_budget=sub_budget
+                ):
+                    writer.emit(
+                        "sub_guard_force_search",
+                        {"reason": "premature_report_after_weak_hits"},
+                        role="sub",
+                        session_id=sub.session_id,
+                    )
+                    continue
                 report = self._finalize_sub_report(
                     sub=sub,
                     writer=writer,
@@ -677,20 +1015,132 @@ class NativeMARunner:
                     subgoal=subgoal,
                     assess_dec=assess_dec,
                     search_history=search_history,
+                    snippet_corpus="\n".join(snippet_corpus_parts),
                     step=f"{step}.report",
                 )
                 break
             # else continue loop; next sub_input will include updated search_history
 
-        return report, n_search, hits_all
+        return report, n_search, hits_all, "\n".join(snippet_corpus_parts)
 
     @staticmethod
-    def _report_is_weak(report) -> bool:
-        return not (
-            (report.claims and any(str(c).strip() for c in report.claims))
-            or str(report.answer_or_finding or "").strip()
-            or (report.evidence and any(getattr(e, "quote_or_snippet", "") for e in report.evidence))
+    def _premature_report_after_weak_hits(
+        assess_dec, *, n_search: int, sub_budget: int
+    ) -> bool:
+        """Block REPORT when hits were useless but search budget remains."""
+        if assess_dec is None:
+            return False
+        if assess_dec.next_action != "REPORT" and assess_dec.query:
+            return False
+        ra = assess_dec.result_assessment
+        if ra is not None and ra.useful:
+            return False
+        return max(0, sub_budget - n_search) > 0
+
+    @staticmethod
+    def _fallback_query(
+        subgoal: str, question: str, search_state: dict[str, Any] | None
+    ) -> str:
+        q, _ = enforce_query_policy(
+            subgoal or question,
+            goal=subgoal,
+            question=question,
+            search_state=search_state,
+            prepend_hypothesis=False,
         )
+        return (q or question)[:180]
+
+    @staticmethod
+    def _clean_final_answer(answer: str, reports: list[dict[str, Any]]) -> str:
+        ans = strip_think_blocks(answer or "").strip()
+        if looks_like_invalid_main_answer(ans):
+            ans = best_span_from_reports(reports)
+        return (ans or "").strip()
+
+    def _force_main_answer(
+        self,
+        *,
+        main,
+        writer: RawTrajectoryWriter,
+        token_usage_total: dict[str, int],
+        question: str,
+        reports_for_main: list[dict[str, Any]],
+        round_id: int,
+        search_state: dict[str, Any] | None = None,
+    ) -> str:
+        guess = best_span_from_reports(reports_for_main)
+        force_obs = main_observation_payload(
+            question=question,
+            reports=reports_for_main,
+            budget=0,
+            round_id=round_id,
+            include_all_full=True,
+        )
+        force_obs["force_answer"] = True
+        force_obs["search_state"] = _obs_search_state(search_state)
+        force_user = (
+            "Budget exhausted. You MUST ANSWER now using Sub reports only. "
+            'Output {"act_type":"ANSWER","answer":"<succinct Exact Answer span>"}. '
+            "Prefer a concrete name/title/number from claims/evidence; "
+            "avoid long explanations or reasoning prose.\n"
+            + dumps_user_json(force_obs)
+        )
+        if self.main_reset_harness_each_round:
+            harness_sid = main.reset_conversation(reason="force_answer")
+            writer.emit(
+                "main_harness_reset",
+                {
+                    "reason": "force_answer",
+                    "harness_epoch": main._harness_epoch,
+                    "harness_session_id": harness_sid,
+                    "n_reports": len(reports_for_main),
+                },
+                role="main",
+                session_id=main.session_id,
+            )
+        writer.emit(
+            "main_input",
+            {"observation": force_obs, "step": "final"},
+            role="main",
+            session_id=main.session_id,
+        )
+        force_turn = main.run(force_user)
+        self._accumulate_usage(token_usage_total, force_turn.usage)
+        writer.emit(
+            "main_output",
+            {
+                "text": force_turn.text,
+                "backend": force_turn.backend,
+                "latency_s": force_turn.latency_s,
+                "usage": force_turn.usage,
+                "error": force_turn.error,
+                "step": "final_force_answer",
+            },
+            role="main",
+            session_id=main.session_id,
+        )
+        force_act = parse_main_action_native(force_turn.text)
+        answer = self._clean_final_answer(force_act.answer, reports_for_main)
+        if force_act.act_type != "ANSWER" or not answer:
+            answer = guess or "unknown"
+            force_act = MainActionNative(
+                act_type="ANSWER",
+                answer=answer,
+                budget=MainBudget(max_search_calls=0),
+            )
+        else:
+            force_act = MainActionNative(
+                act_type="ANSWER",
+                answer=answer,
+                budget=MainBudget(max_search_calls=0),
+            )
+        writer.emit(
+            "main_decision",
+            {**force_act.to_dict(), "forced_final_answer": True},
+            role="main",
+            session_id=main.session_id,
+        )
+        return answer
 
     def _finalize_sub_report(
         self,
@@ -702,35 +1152,47 @@ class NativeMARunner:
         subgoal: str,
         assess_dec,
         search_history: list[dict[str, Any]],
+        snippet_corpus: str = "",
         step: str,
     ):
-        """Ensure REPORT has concrete claims/finding; retry once if empty."""
-        from native_ma.protocol import EvidenceItem, SubReportNative
-
+        """Ensure REPORT has snippet-backed evidence; retry once if weak."""
         report = parse_sub_report_native(text, default_subgoal=subgoal)
-        if not self._report_is_weak(report):
+        report = sanitize_report_against_snippets(report, snippet_corpus)
+        if report_is_usable_for_main(report):
             writer.emit(
                 "sub_report",
-                report.to_dict(),
+                {
+                    **report.to_dict(),
+                    "report_grounded": report_is_grounded_for_main(
+                        report, snippet_corpus
+                    ),
+                    "report_has_substantive_conclusion": report_has_substantive_conclusion(
+                        report
+                    ),
+                },
                 role="sub",
                 session_id=sub.session_id,
             )
             return report
 
+        snippet_hint = snippet_corpus[-1200:] if snippet_corpus else ""
         retry_msg = (
-            "Invalid REPORT: claims/answer_or_finding/evidence are empty.\n"
-            "Output ONE full REPORT JSON now with:\n"
-            "- answer_or_finding: succinct Exact-Answer-like span or best candidate\n"
-            "- claims: 1-3 short factual findings from snippets\n"
-            "- evidence: quotes with doc_id from tool hits\n"
+            "Invalid REPORT: missing answer_or_finding and/or claims.\n"
+            "Evidence-only REPORTs are rejected. Output ONE full REPORT JSON now with ALL fields:\n"
+            "- answer_or_finding: short Exact-Answer-like span copied from snippets (required)\n"
+            "- claims: 1-3 short facts, each tied to a docid (required)\n"
+            "- evidence: [{doc_id, quote_or_snippet}] with quote_or_snippet copied verbatim\n"
             "- sources: docids\n"
             "- status: SUPPORTED|PARTIAL|FAILED\n"
             f"Subgoal: {subgoal}\n"
-            f"Recent search history: {json.dumps(search_history[-3:], ensure_ascii=False)}"
+            f"Recent search history: {json.dumps(search_history[-3:], ensure_ascii=False)}\n"
         )
+        if snippet_hint:
+            retry_msg += f"Snippet tail for quoting:\n{snippet_hint}\n"
+        retry_msg += "\n" + SUB_REPORT_TOOL_TAIL + "\n"
         writer.emit(
             "sub_report_retry",
-            {"reason": "empty_report_fields"},
+            {"reason": "missing_conclusion_fields"},
             role="sub",
             session_id=sub.session_id,
         )
@@ -750,8 +1212,9 @@ class NativeMARunner:
             session_id=sub.session_id,
         )
         report = parse_sub_report_native(retry_turn.text, default_subgoal=subgoal)
+        report = sanitize_report_against_snippets(report, snippet_corpus)
 
-        if self._report_is_weak(report):
+        if not report_is_usable_for_main(report):
             # Last resort: lift facts from assessment / history so Main is not empty-handed.
             facts = []
             if assess_dec is not None:
@@ -759,7 +1222,13 @@ class NativeMARunner:
                 ra = assess_dec.result_assessment
                 if ra is not None:
                     facts.extend([str(x) for x in (ra.new_facts or []) if str(x).strip()])
-            facts = [f for f in facts if f][:3]
+            facts = [
+                f
+                for f in facts
+                if f
+                and not looks_like_uncertainty_prose(f)
+                and len(f) <= MAX_MAIN_ANSWER_CHARS
+            ][:3]
             docids = []
             for h in search_history:
                 for d in h.get("top_docids") or []:
@@ -787,7 +1256,13 @@ class NativeMARunner:
 
         writer.emit(
             "sub_report",
-            {**report.to_dict(), "report_retry": True},
+            {
+                **report.to_dict(),
+                "report_retry": True,
+                "report_has_substantive_conclusion": report_has_substantive_conclusion(
+                    report
+                ),
+            },
             role="sub",
             session_id=sub.session_id,
         )
@@ -803,19 +1278,17 @@ class NativeMARunner:
         step: int,
     ):
         """One retry if post-tool JSON omits result_assessment."""
-        from native_ma.protocol import ResultAssessment
-
         dec = parse_sub_search_decision(text)
         if dec is not None and dec.result_assessment is not None:
             return text, dec, False
         # Direct REPORT without assessment → force assessment decision first.
         retry_msg = (
             "Invalid after tool result: you omitted result_assessment.\n"
-            "Resend ONE JSON object with ALL of:\n"
+            "Resend ONE JSON object only (no thinking tags):\n"
             'known_facts, information_gap, search_intent, '
             'result_assessment={useful,new_facts,remaining_gap}, '
             "next_action=SEARCH|REPORT"
-            " (and query if SEARCH). Do not output a bare REPORT yet."
+            " (query required if SEARCH; 3-8 keywords). Do not output a bare REPORT yet."
         )
         writer.emit(
             "sub_assessment_retry",

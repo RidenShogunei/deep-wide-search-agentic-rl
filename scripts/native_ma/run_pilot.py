@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import random
 import sys
 from pathlib import Path
@@ -42,17 +41,33 @@ def main() -> int:
     )
     ap.add_argument("--index", default=str(ROOT / "indexes/bm25"))
     ap.add_argument("--out", default=str(ROOT / "trajectories/native_ma"))
-    ap.add_argument("--prefer-harness", action="store_true", default=False)
-    ap.add_argument("--no-harness", action="store_true", help="Force MiniMax-direct sessions")
-    ap.add_argument("--use-harness", action="store_true", help="Try DeepSeek Harness first")
-    ap.add_argument("--max-main-rounds", type=int, default=2)
-    ap.add_argument("--sub-max-searches", type=int, default=3)
+    ap.add_argument(
+        "--no-harness",
+        action="store_true",
+        help="(Debug only) Force MiniMax-direct sessions instead of Harness",
+    )
+    ap.add_argument(
+        "--allow-direct-fallback",
+        action="store_true",
+        help="If Harness errors/empty, fall back to MiniMax-direct (default: off)",
+    )
+    ap.add_argument("--max-main-rounds", type=int, default=3)
+    ap.add_argument("--sub-max-searches", type=int, default=5)
     ap.add_argument("--model", default=None)
     args = ap.parse_args()
 
-    prefer_harness = bool(args.use_harness) and not bool(args.no_harness)
+    prefer_harness = not bool(args.no_harness)
+    allow_direct_fallback = bool(args.allow_direct_fallback)
     ids = list(args.ids) if args.ids else _pick_ids(Path(args.split), args.n, args.seed)
     print("RUN_IDS", ids)
+    print(
+        "HARNESS",
+        {
+            "prefer_harness": prefer_harness,
+            "allow_direct_fallback": allow_direct_fallback,
+            "harness_mode": "spawn_b" if prefer_harness else "direct",
+        },
+    )
 
     runner = NativeMARunner(
         index_path=args.index,
@@ -61,6 +76,7 @@ def main() -> int:
         max_main_rounds=args.max_main_rounds,
         sub_max_searches=args.sub_max_searches,
         prefer_harness=prefer_harness,
+        allow_direct_fallback=allow_direct_fallback,
         model=args.model,
     )
 

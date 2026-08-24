@@ -116,6 +116,7 @@ def enforce_query_policy(
     goal: str,
     question: str,
     search_state: dict[str, Any] | None,
+    prepend_hypothesis: bool = True,
 ) -> tuple[str, str | None]:
     """Return (possibly rewritten query, note). Soft rewrite for runtime guard."""
     ss = search_state or {}
@@ -162,10 +163,19 @@ def enforce_query_policy(
             for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-]{3,}", src)
             if t.lower() not in stop
         ]
-        q = " ".join(toks[:12])[:180] or stripped[:180]
+        q = " ".join(toks[:8])[:180] or stripped[:180]
         note = "compressed_verbatim_goal"
 
-    if hyps and not query_contains_hypothesis(q, hyps):
+    words = q.split()
+    if len(words) > 10:
+        q = " ".join(words[:8])[:180]
+        note = (note + "+" if note else "") + "trim_long_query"
+
+    if (
+        prepend_hypothesis
+        and hyps
+        and not query_contains_hypothesis(q, hyps)
+    ):
         q = f"{hyps[0]} {q}".strip()[:200]
         note = (note + "+" if note else "") + "prepend_hypothesis"
 
@@ -176,9 +186,14 @@ def hypotheses_from_report(report: dict[str, Any] | None, limit: int = 5) -> lis
     """Pull candidate entity strings from a Sub report."""
     if not report:
         return []
-    blob = " ".join(
-        str(x) for x in (report.get("claims") or []) + (report.get("evidence") or [])
-    )
+    # Use model-authored claims only; raw snippet/evidence text pollutes hops
+    # (e.g. page titles like "England Test Cricketers" from BM25 metadata).
+    claims = report.get("claims") or []
+    if isinstance(claims, str):
+        claims = [claims]
+    blob = " ".join(str(x) for x in claims)
+    if not blob.strip():
+        return []
     # Prefer "Candidate entity..." patterns and Proper Case spans
     out: list[str] = []
     for m in re.finditer(

@@ -70,9 +70,16 @@ def _get_snippet_tokenizer():
         return _snippet_tokenizer
     from transformers import AutoTokenizer
 
-    _snippet_tokenizer = AutoTokenizer.from_pretrained(
-        _SNIPPET_TOKENIZER_NAME, trust_remote_code=True
-    )
+    try:
+        _snippet_tokenizer = AutoTokenizer.from_pretrained(
+            _SNIPPET_TOKENIZER_NAME,
+            trust_remote_code=True,
+            local_files_only=True,
+        )
+    except OSError:
+        _snippet_tokenizer = AutoTokenizer.from_pretrained(
+            _SNIPPET_TOKENIZER_NAME, trust_remote_code=True
+        )
     return _snippet_tokenizer
 
 

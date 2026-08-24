@@ -57,11 +57,11 @@ Recorded in `native_ma/versions.lock.json`.
 - Provider template: `native_ma/harness_config/settings.minimax.yaml.example`.
 - Secrets only via `.env` (see `.env.example`); never commit keys.
 - `AgentSession` creates **isolated** Main/Sub `session_id`s with durable message logs.
-- DeepSeek Harness is initialized when `--use-harness` is set. Against MiniMax via the
-  default `deepseek-official` route, the runtime currently returns
-  `finish_reason=error` / empty text; the session layer **falls back to MiniMax direct**
-  for that turn and logs `harness_empty_fallback`. Pilot defaults to MiniMax-direct
-  sessions for reliability while keeping the same isolation + raw schema.
+- DeepSeek Harness is the **default** backend. MiniMax is mounted through
+  `llm-pi-ai` (`provider=minimax`) via `native_ma/harness_config/cordis.minimax.yml`.
+  Do **not** point `DEEPSEEK_BASE_URL` at MiniMax — that breaks `llm-deepseek`.
+  Direct MiniMax fallback is off by default; enable with `--allow-direct-fallback`.
+  Verify with: `python scripts/native_ma/smoke_harness_minimax.py`
 - Do **not** copy Harness source into this repo.
 
 ## BM25 bridge
@@ -101,15 +101,20 @@ pip install 'deepseek-harness-sdk==0.1.1rc1' -i https://pypi.org/simple/
 
 python scripts/native_ma/smoke_minimax.py
 python scripts/native_ma/smoke_bm25_bridge.py
+python scripts/native_ma/smoke_harness_minimax.py
 python scripts/native_ma/smoke_episode.py
 
-# 3-episode smoke
+# 3-episode smoke (Harness + MiniMax via llm-pi-ai; default)
 python scripts/native_ma/run_pilot.py --n 3 --seed 42 \
-  --out trajectories/native_ma/smoke --no-harness
+  --out trajectories/native_ma/smoke
+
+# MiniMax-direct only (no Harness runtime)
+python scripts/native_ma/run_pilot.py --n 3 --seed 42 \
+  --out trajectories/native_ma/smoke_direct --no-harness
 
 # ≤20 pilot (train split only)
 python scripts/native_ma/run_pilot.py --n 20 --seed 42 \
-  --out trajectories/native_ma/pilot --no-harness
+  --out trajectories/native_ma/pilot
 
 python scripts/native_ma/report_pilot.py \
   --traj trajectories/native_ma/pilot \
@@ -238,19 +243,76 @@ Prompt alignment fixed the empty-report / no-ANSWER process failure mode on this
 seed, but EM remains 0 — retrieval/answer span quality is still the bottleneck,
 not schema compliance alone.
 
+### Retrieval / multi-hop fix (v3)
+
+`PROMPT_SCHEMA_VERSION=native_ma.prompt.v3` + runner fixes after pilot_v3 autopsy:
+
+- **Bug**: with `max_main_rounds=2`, last-round SPAWN was converted to ANSWER
+  *before* the Sub ran → second hop never executed (seen as unused second subgoals).
+  Now last-round SPAWN still runs; force ANSWER only after that report.
+- Strip unclosed MiniMax `<think>` from Main/Sub JSON; reject think-leak subgoals/answers.
+- Soft `enforce_query_policy` + SearchState hypotheses across Sub hops.
+- Defaults: `--max-main-rounds 3 --sub-max-searches 5`.
+- Force ≥1 SEARCH before REPORT when budget remains.
+
+```bash
+python scripts/native_ma/run_pilot.py --n 10 --seed 123 \
+  --out trajectories/native_ma/pilot_v4 --no-harness
+```
+
+### Stage C′′′ (n=10, seed=123, prompt v3 + hop fix) vs pilot_v3
+
+| Metric | pilot_v3 | **pilot_v4** |
+|--------|----------|--------------|
+| final_em | 0.00 | **0.20** |
+| answer_visible@512 | 0.00 | **0.20** |
+| evidence_doc_hit@k | 0.50 | **0.60** |
+| gold_doc_hit@k | 0.10 | **0.40** |
+| avg_n_search | ~2.4 | **7.2** |
+| avg_sub_sessions | 1.0 | **2.3** |
+| report nonempty | 0.60 | **0.83** |
+| `<think>`-leak answers | 4/10 | **0/10** |
+| leakage audit | 10/10 | **10/10** |
+
+Correct on this seed: `593` (February 9, 2021), `1035` (Mountain View).
+Second-hop SPAWN now executes; remaining errors are mostly wrong span /
+wrong entity after retrieval, not process collapse.
+
+### Harness path (n=10, seed=123) vs MiniMax-direct pilot_v4
+
+```bash
+python scripts/native_ma/run_pilot.py --n 10 --seed 123 \
+  --out trajectories/native_ma/pilot_harness_v4
+```
+
+| Metric | pilot_v4 (direct) | **pilot_harness_v4** |
+|--------|-------------------|----------------------|
+| final_em | **0.20** | 0.10 |
+| answer_visible@512 | 0.20 | 0.10 |
+| evidence_doc_hit@k | 0.60 | 0.50 |
+| avg_n_search | 7.2 | 4.4 |
+| avg_sub_sessions | 2.3 | 2.1 |
+| model turns `harness` / `direct` | 0 / 240 | **150 / 0** |
+| leakage audit | 10/10 | **10/10** |
+
+Harness route is live end-to-end (`provider=minimax` via `llm-pi-ai`).
+Same seed: only `593` correct under Harness (direct also got `1035`).
+Quality gap is retrieval/span, not backend wiring; Harness is the default,
+keep `--no-harness` for cheaper ablation.
+
 ## Known issues
 
-1. Harness `deepseek-official` + MiniMax model id does not yet yield non-empty
-   completions; need a validated `llm-pi-ai` cordis composition for full Harness-native
-   tool loops, or keep MiniMax-direct + isolated sessions (current pilot path).
-2. MiniMax returns visible `<think>` reasoning in `content`; stored in raw text.
+1. Harness MiniMax route works via `llm-pi-ai` (`smoke_harness_minimax` OK).
+   SDK runtime cannot import `@deepseek-ai/dsh-credentials-local`; env
+   `MINIMAX_API_KEY` is enough for `apiKeyEnv` resolution.
+2. MiniMax returns visible `<think>` reasoning in `content`; stored in raw text;
+   parsers strip closed/unclosed think before JSON extract.
 3. Tokenizer load for snip512 requires local HF cache / `HF_HUB_OFFLINE=1`.
 4. API cost estimate field is reserved (`null`) until pricing is wired.
-5. Many episodes still end without a clean Main `ANSWER` (`main_no_answer` /
-   fallback from last report); first-turn SPAWN guard added after the pilot run.
+5. Some episodes still end with weak Main answers; first-turn SPAWN guard +
+   final-round hop execution added after early pilots.
 6. `sub_evidence_assessment_sft` yield was low on the first pilot; post-tool
-   assessment retry now recovers real `result_assessment` fields (verified on
-   `trajectories/native_ma/smoke_assess`, 3 assessment SFT samples from 1 episode).
+   assessment retry now recovers real `result_assessment` fields.
 
 ## Full collection recommendation
 

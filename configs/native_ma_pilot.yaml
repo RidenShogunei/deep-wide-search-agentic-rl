@@ -5,9 +5,11 @@ split: data/bc/split_ids.json
 n: 20
 seed: 42
 max_main_rounds: 3
-sub_max_searches: 4
+sub_max_searches: 5
 k: 5
 snippet_max_tokens: 512
+# DeepSeek Harness + MiniMax via llm-pi-ai (cordis.minimax.yml, provider=minimax)
 prefer_harness: true
+harness_provider: minimax
 model: MiniMax-M3
 trajectory_dir: trajectories/native_ma/pilot
