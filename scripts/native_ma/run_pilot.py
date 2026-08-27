@@ -30,6 +30,29 @@ def _pick_ids(split_path: Path, n: int, seed: int) -> list[str]:
     return train_ids[:n]
 
 
+def _existing_query_ids(out_dir: Path) -> set[str]:
+    done: set[str] = set()
+    for p in out_dir.glob("*.summary.json"):
+        try:
+            s = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        qid = s.get("query_id")
+        if qid is not None:
+            done.add(str(qid))
+    return done
+
+
+def _load_all_summaries(out_dir: Path) -> list[dict]:
+    rows = []
+    for p in sorted(out_dir.glob("*.summary.json")):
+        try:
+            rows.append(json.loads(p.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError):
+            continue
+    return rows
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=3)
@@ -54,20 +77,64 @@ def main() -> int:
     ap.add_argument("--max-main-rounds", type=int, default=3)
     ap.add_argument("--sub-max-searches", type=int, default=5)
     ap.add_argument("--model", default=None)
+    ap.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Disable step-by-step console progress (default: verbose)",
+    )
+    ap.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Skip query_ids that already have *.summary.json under --out (resume)",
+    )
     args = ap.parse_args()
 
     prefer_harness = not bool(args.no_harness)
     allow_direct_fallback = bool(args.allow_direct_fallback)
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
     ids = list(args.ids) if args.ids else _pick_ids(Path(args.split), args.n, args.seed)
-    print("RUN_IDS", ids)
+    skipped = 0
+    if args.skip_existing:
+        done = _existing_query_ids(out_dir)
+        before = len(ids)
+        ids = [q for q in ids if str(q) not in done]
+        skipped = before - len(ids)
+    print("RUN_IDS", ids, flush=True)
     print(
         "HARNESS",
         {
             "prefer_harness": prefer_harness,
             "allow_direct_fallback": allow_direct_fallback,
             "harness_mode": "spawn_b" if prefer_harness else "direct",
+            "verbose": not bool(args.quiet),
+            "skip_existing": bool(args.skip_existing),
+            "n_skipped": skipped,
+            "n_todo": len(ids),
+            "out": str(out_dir),
         },
+        flush=True,
     )
+    if not ids:
+        print("NOTHING_TO_RUN (all ids already have summaries)", flush=True)
+        convert_stats = convert_dir(out_dir, out_dir / "derived_sft.jsonl")
+        convert_em = convert_dir(
+            out_dir,
+            out_dir / "derived_sft_em.jsonl",
+            require_em=True,
+            require_submit_report=True,
+        )
+        all_summ = _load_all_summaries(out_dir)
+        report = write_report(
+            out_dir,
+            ROOT / "outputs/native_ma/pilot_report.json",
+            audit={"n": 0, "n_pass": 0, "results": []},
+        )
+        print("CONVERT", json.dumps(convert_stats, ensure_ascii=False))
+        print("CONVERT_EM", json.dumps(convert_em, ensure_ascii=False))
+        print("REPORT", json.dumps(report, ensure_ascii=False)[:2000])
+        print("NATIVE_MA_RUN_OK", "n=", len(all_summ), "(resume empty)")
+        return 0
 
     runner = NativeMARunner(
         index_path=args.index,
@@ -78,13 +145,14 @@ def main() -> int:
         prefer_harness=prefer_harness,
         allow_direct_fallback=allow_direct_fallback,
         model=args.model,
+        verbose=not bool(args.quiet),
     )
 
     summaries = []
     audits = []
     for qid in ids:
         task = _load_task_by_id(args.decrypted, qid)
-        print("EPISODE_START", qid)
+        print("EPISODE_START", qid, flush=True)
         summary = runner.run_task(task, split="train")
         aud = audit_episode(summary["raw_path"], summary["labels_path"])
         summaries.append(summary)
@@ -97,15 +165,22 @@ def main() -> int:
                     "episode_id": summary["episode_id"],
                     "em": summary["metrics"].get("final_em"),
                     "n_search": summary["metrics"].get("n_search"),
+                    "final_answer": summary["metrics"].get("final_answer"),
                     "audit_pass": aud.get("pass"),
                     "leaks": aud.get("leaks"),
                 },
                 ensure_ascii=False,
             ),
+            flush=True,
         )
 
-    out_dir = Path(args.out)
     convert_stats = convert_dir(out_dir, out_dir / "derived_sft.jsonl")
+    convert_em = convert_dir(
+        out_dir,
+        out_dir / "derived_sft_em.jsonl",
+        require_em=True,
+        require_submit_report=True,
+    )
     report = write_report(
         out_dir,
         ROOT / "outputs/native_ma/pilot_report.json",
@@ -116,8 +191,9 @@ def main() -> int:
         },
     )
     print("CONVERT", json.dumps(convert_stats, ensure_ascii=False))
+    print("CONVERT_EM", json.dumps(convert_em, ensure_ascii=False))
     print("REPORT", json.dumps(report, ensure_ascii=False)[:2000])
-    print("NATIVE_MA_RUN_OK", "n=", len(summaries))
+    print("NATIVE_MA_RUN_OK", "n=", len(summaries), "skipped=", skipped)
     return 0
 
 

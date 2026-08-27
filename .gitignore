@@ -32,6 +32,10 @@ logs/
 .DS_Store
 *.swp
 
+# Harness local Cordis plugins
+native_ma/harness_plugins/**/node_modules/
+native_ma/harness_plugins/**/package-lock.json
+
 # JVM crash dumps
 hs_err_pid*.log
 replay_pid*.log

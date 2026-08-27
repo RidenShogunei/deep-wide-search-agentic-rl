@@ -43,6 +43,131 @@ def _chat_template_kwargs(tokenizer) -> dict[str, Any]:
         return {}
 
 
+def _assistant_blocks_to_openai(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert dsh content-block messages into OpenAI-style chat + tool_calls.
+
+    Falls back to JSON-serialized blocks when a message cannot be flattened.
+    """
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        role = m.get("role")
+        content = m.get("content")
+        if role == "system":
+            out.append({"role": "system", "content": content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)})
+            continue
+        if role == "user":
+            if isinstance(content, str):
+                out.append({"role": "user", "content": content})
+            elif isinstance(content, list):
+                texts = [
+                    str(b.get("text") or "")
+                    for b in content
+                    if isinstance(b, dict) and b.get("type") == "text"
+                ]
+                out.append({"role": "user", "content": "".join(texts) or json.dumps(content, ensure_ascii=False)})
+            else:
+                out.append({"role": "user", "content": str(content or "")})
+            continue
+        if role == "tool":
+            out.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": str(m.get("tool_call_id") or ""),
+                    "name": str(m.get("name") or ""),
+                    "content": content if isinstance(content, str) else json.dumps(content, ensure_ascii=False),
+                }
+            )
+            continue
+        if role == "assistant":
+            if isinstance(content, str):
+                out.append({"role": "assistant", "content": content})
+                continue
+            if not isinstance(content, list):
+                out.append({"role": "assistant", "content": str(content or "")})
+                continue
+            texts: list[str] = []
+            tool_calls: list[dict[str, Any]] = []
+            for b in content:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "text":
+                    texts.append(str(b.get("text") or ""))
+                elif b.get("type") == "tool-call":
+                    args = b.get("arguments")
+                    if not isinstance(args, str):
+                        args = json.dumps(args or {}, ensure_ascii=False)
+                    tool_calls.append(
+                        {
+                            "id": str(b.get("id") or f"call_{len(tool_calls)}"),
+                            "type": "function",
+                            "function": {
+                                "name": str(b.get("name") or ""),
+                                "arguments": args,
+                            },
+                        }
+                    )
+            row: dict[str, Any] = {
+                "role": "assistant",
+                "content": "".join(texts) if texts else "",
+            }
+            if tool_calls:
+                row["tool_calls"] = tool_calls
+            # If empty content and no tool_calls, keep JSON blocks as last resort.
+            if not row["content"] and not tool_calls:
+                row["content"] = json.dumps(content, ensure_ascii=False)
+            out.append(row)
+            continue
+        # Unknown role: stringify
+        out.append({"role": str(role or "user"), "content": str(content or "")})
+    return out
+
+
+def _messages_have_dsh_blocks(messages: list[dict[str, Any]]) -> bool:
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list):
+            return True
+        if m.get("role") == "tool":
+            return True
+        if m.get("tool_calls"):
+            return True
+    return False
+
+
+def _prepare_messages_for_chat(
+    tokenizer, messages: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Normalize dsh structured messages for ``apply_chat_template``."""
+    if not _messages_have_dsh_blocks(messages):
+        return messages
+    openai_msgs = _assistant_blocks_to_openai(messages)
+    # Probe whether this tokenizer accepts tool_calls / tool roles.
+    try:
+        _apply_chat(tokenizer, openai_msgs, add_generation_prompt=False)
+        return openai_msgs
+    except Exception:
+        pass
+    # Fallback: stable JSON serialization of each message (preserves tool-call blocks).
+    flat: list[dict[str, Any]] = []
+    for m in messages:
+        role = m.get("role") or "user"
+        content = m.get("content")
+        if isinstance(content, list):
+            content = json.dumps(content, ensure_ascii=False)
+        elif role == "tool":
+            content = json.dumps(
+                {
+                    "tool_call_id": m.get("tool_call_id"),
+                    "name": m.get("name"),
+                    "content": content,
+                },
+                ensure_ascii=False,
+            )
+            role = "user"
+        flat.append({"role": "assistant" if role == "assistant" else ("system" if role == "system" else "user"), "content": str(content or "")})
+    return flat
+
+
 def _apply_chat(tokenizer, messages: list[dict[str, Any]], **extra) -> str:
     kw = _chat_template_kwargs(tokenizer)
     kw.update(extra)
@@ -73,6 +198,11 @@ def _expand_assistant_turns(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for i, m in enumerate(msgs):
             if m.get("role") != "assistant":
                 continue
+            # Skip empty assistant placeholders
+            content = m.get("content")
+            if content in (None, "", []):
+                if not m.get("tool_calls"):
+                    continue
             out.append(
                 {
                     **{k: v for k, v in r.items() if k != "messages"},
@@ -137,6 +267,7 @@ class ChatSFTDataset(Dataset):
 
     def _mask_assistant_labels(self, messages: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         tok = self.tokenizer
+        messages = _prepare_messages_for_chat(tok, messages)
         # Expanded (or any) example ending in assistant: train exactly like inference.
         # prompt = chat_template(..., add_generation_prompt=True, enable_thinking=False)
         #      → ends with <think>\n\n</think>\n\n
@@ -148,7 +279,9 @@ class ChatSFTDataset(Dataset):
         ):
             prompt = _apply_chat(tok, messages[:-1], add_generation_prompt=True)
             # Match completed-turn ending used by Qwen chat template.
-            response = messages[-1]["content"]
+            response = messages[-1].get("content")
+            if not isinstance(response, str):
+                response = json.dumps(response, ensure_ascii=False)
             # Prefer template-consistent closing if present in a full render.
             full_ref = _apply_chat(tok, messages, add_generation_prompt=False)
             if full_ref.startswith(prompt):

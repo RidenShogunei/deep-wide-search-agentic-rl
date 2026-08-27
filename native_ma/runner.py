@@ -14,13 +14,14 @@ os.environ.setdefault("OPENAI_API_KEY", "sk-dummy")
 from envs.browsecomp_plus.evaluator import BrowseCompPlusEvaluator
 from native_ma import PROMPT_SCHEMA_VERSION, SCHEMA_VERSION
 from native_ma.bm25_bridge import BM25Bridge
-from native_ma.harness_sessions import SPAWN_CORDIS, make_main_session, make_sub_session
+from native_ma.harness_sessions import DEFAULT_CORDIS, make_main_session, make_sub_session
 from native_ma.harness_runtime import HarnessEpisodeRuntime
 from multi_agent.search_state import (
     empty_search_state,
     enforce_query_policy,
     merge_search_state,
 )
+from native_ma.progress import Progress
 from native_ma.protocol import (
     EvidenceItem,
     MainActionNative,
@@ -30,6 +31,7 @@ from native_ma.protocol import (
     SubSearchDecision,
     best_span_from_reports,
     dumps_user_json,
+    is_good_main_answer_span,
     looks_like_reasoning_leak,
     looks_like_json_subgoal,
     looks_like_invalid_main_answer,
@@ -51,6 +53,8 @@ from native_ma.protocol import (
     report_has_substantive_conclusion,
     SUB_REPORT_TOOL_TAIL,
     SUB_USER_HINT,
+    SUB_HARNESS_TASK_TAIL,
+    build_submit_report_retry_prompt,
     sub_observation_payload,
 )
 from native_ma.trajectory import RawTrajectoryWriter
@@ -100,6 +104,13 @@ def _answer_in_text(answer: str, text: str) -> bool:
     return ans.lower() in (text or "").lower()
 
 
+def _short_console(text: str, n: int = 160) -> str:
+    s = " ".join((text or "").split())
+    if len(s) <= n:
+        return s
+    return s[: n - 1] + "…"
+
+
 def _obs_search_state(
     state: dict[str, Any] | None,
     *,
@@ -133,10 +144,14 @@ class NativeMARunner:
         allow_direct_fallback: bool = True,
         cordis_path: str | Path | None = None,
         model: str | None = None,
+        verbose: bool = True,
     ):
         self.bridge = BM25Bridge.from_index(
             index_path, k=k, snippet_max_tokens=snippet_max_tokens
         )
+        self.index_path = index_path
+        self.bm25_k = k
+        self.bm25_snippet_max_tokens = snippet_max_tokens
         self.trajectory_dir = Path(trajectory_dir)
         self.session_root = Path(session_root)
         self.max_main_rounds = max_main_rounds
@@ -147,6 +162,8 @@ class NativeMARunner:
         self.allow_direct_fallback = allow_direct_fallback
         self.cordis_path = Path(cordis_path) if cordis_path else None
         self.model = model
+        self.verbose = verbose
+        self.progress = Progress(enabled=verbose)
         self.evaluator = BrowseCompPlusEvaluator(mode="exact_match")
         self.versions = load_versions_lock()
 
@@ -158,7 +175,7 @@ class NativeMARunner:
         evidence_ids = _doc_ids(task.get("evidence_docs"))
 
         episode_id = str(uuid.uuid4())
-        spawn_cordis = self.cordis_path or SPAWN_CORDIS
+        spawn_cordis = self.cordis_path or DEFAULT_CORDIS
         harness_mode = "spawn_b" if self.prefer_harness else "direct"
         writer = RawTrajectoryWriter(
             self.trajectory_dir,
@@ -196,6 +213,11 @@ class NativeMARunner:
                 model=self.model,
                 allow_direct_fallback=self.allow_direct_fallback,
                 cordis_path=spawn_cordis,
+                progress=self.progress,
+                index_path=self.index_path,
+                bm25_k=self.bm25_k,
+                bm25_snippet_max_tokens=self.bm25_snippet_max_tokens,
+                bm25_bridge=self.bridge,
             )
             main = harness_rt.create_main_session()
         else:
@@ -206,7 +228,10 @@ class NativeMARunner:
                 allow_direct_fallback=True,
                 model=self.model,
                 harness_mode="direct",
+                progress=self.progress,
             )
+        self.progress.section(f"episode qid={query_id} mode={harness_mode}")
+        self.progress.main(f"session={main.session_id} backend={main.backend}")
         writer.emit(
             "session_created",
             {
@@ -248,6 +273,8 @@ class NativeMARunner:
                 obs["search_state"] = _obs_search_state(search_state)
                 user = (
                     "BrowseComp-Plus planner observation (JSON).\n"
+                    "Reason over Sub reports like Explanation; if ANSWER, emit only a "
+                    "succinct Exact Answer span supported by those reports.\n"
                     "Follow the few-shot: SPAWN one focused subgoal per turn; "
                     "ANSWER by copying a short span from Sub claims/evidence quotes.\n"
                     "Output one JSON action only.\n"
@@ -264,8 +291,18 @@ class NativeMARunner:
                     role="main",
                     session_id=main.session_id,
                 )
+                self.progress.main(
+                    f"round={round_id} waiting model "
+                    f"(reports={len(reports_for_main)}, "
+                    f"history={len(obs.get('history_summary') or [])}) …"
+                )
                 turn = main.run(user)
                 self._accumulate_usage(token_usage_total, turn.usage)
+                self.progress.main(
+                    f"round={round_id} got reply backend={turn.backend} "
+                    f"latency={turn.latency_s:.1f}s "
+                    f"text={_short_console(turn.text)}"
+                )
                 writer.emit(
                     "main_output",
                     {
@@ -334,6 +371,22 @@ class NativeMARunner:
                     action.answer
                 ):
                     repaired = best_span_from_reports(reports_for_main)
+                    if (
+                        round_id >= self.max_main_rounds - 1
+                        and reports_for_main
+                        and not is_good_main_answer_span(repaired)
+                    ):
+                        final_answer = self._force_main_answer(
+                            main=main,
+                            writer=writer,
+                            token_usage_total=token_usage_total,
+                            question=question,
+                            reports_for_main=reports_for_main,
+                            round_id=round_id,
+                            search_state=search_state,
+                        )
+                        answered_by_main_action = True
+                        break
                     writer.emit(
                         "main_guard_clean_answer",
                         {
@@ -346,7 +399,7 @@ class NativeMARunner:
                     )
                     action = MainActionNative(
                         act_type="ANSWER",
-                        answer=repaired,
+                        answer=repaired if is_good_main_answer_span(repaired) else "",
                         budget=MainBudget(max_search_calls=0),
                     )
                 # Guard: ANSWER requires at least one Sub report with finding/claims.
@@ -392,6 +445,12 @@ class NativeMARunner:
                     role="main",
                     session_id=main.session_id,
                 )
+                if action.act_type == "ANSWER":
+                    self.progress.main(f"ANSWER → {_short_console(action.answer, 80)}")
+                else:
+                    self.progress.main(
+                        f"SPAWN subgoal={_short_console(action.subgoal, 100)}"
+                    )
 
                 if action.act_type == "ANSWER":
                     final_answer = self._clean_final_answer(
@@ -418,7 +477,11 @@ class NativeMARunner:
                         model=self.model,
                         harness_mode="direct",
                         parent_session_id=main.session_id,
+                        progress=self.progress,
                     )
+                self.progress.sub(
+                    f"spawned session={sub.session_id} budget={sub_budget}"
+                )
                 writer.emit(
                     "session_created",
                     {
@@ -442,6 +505,10 @@ class NativeMARunner:
                     sub_budget=sub_budget,
                     token_usage_total=token_usage_total,
                     search_state=search_state,
+                    use_harness_tools=bool(
+                        harness_rt is not None and sub.harness_mode == "tool_search"
+                    ),
+                    harness_rt=harness_rt,
                 )
                 n_search += n_search_delta
                 all_hits.extend(hits)
@@ -461,6 +528,17 @@ class NativeMARunner:
                     snippet_corpus=sub_snippet_corpus,
                 )
                 reports_for_main.append(report_event_payload)
+                finding = ""
+                if isinstance(report_event_payload.get("report"), dict):
+                    finding = str(
+                        report_event_payload["report"].get("answer_or_finding") or ""
+                    )
+                self.progress.main(
+                    f"got report from {sub.session_id} "
+                    f"status={report.status} "
+                    f"finding={_short_console(finding, 100)} "
+                    f"weak={bool(report_event_payload.get('suppressed_weak_report'))}"
+                )
                 if report_is_usable_for_main(report):
                     search_state = merge_search_state(
                         search_state,
@@ -606,7 +684,399 @@ class NativeMARunner:
         sub_budget: int,
         token_usage_total: dict[str, int],
         search_state: dict[str, Any] | None = None,
+        use_harness_tools: bool = False,
+        harness_rt: HarnessEpisodeRuntime | None = None,
     ):
+        if use_harness_tools:
+            return self._run_sub_harness_tools(
+                sub=sub,
+                writer=writer,
+                subgoal=subgoal,
+                question=question,
+                sub_budget=sub_budget,
+                token_usage_total=token_usage_total,
+                search_state=search_state,
+                harness_rt=harness_rt,
+            )
+        return self._run_sub_prompt_loop(
+            sub=sub,
+            writer=writer,
+            subgoal=subgoal,
+            question=question,
+            sub_budget=sub_budget,
+            token_usage_total=token_usage_total,
+            search_state=search_state,
+        )
+
+    def _extract_harness_search_events(
+        self, events: list[Any]
+    ) -> list[dict[str, Any]]:
+        """Best-effort parse of Harness session events into search call records."""
+        out: list[dict[str, Any]] = []
+        for ev in events or []:
+            if not isinstance(ev, dict):
+                continue
+            et = str(ev.get("type") or "")
+            data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+            blob = json.dumps(ev, ensure_ascii=False)
+            looks_search = (
+                "search" in et.lower()
+                or '"name":"search"' in blob
+                or '"toolName":"search"' in blob
+                or data.get("name") == "search"
+                or data.get("toolName") == "search"
+            )
+            if not looks_search:
+                continue
+            args = data.get("arguments") or data.get("args") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = {"query": args}
+            query = ""
+            if isinstance(args, dict):
+                query = str(args.get("query") or "")
+            out.append(
+                {
+                    "event_type": et,
+                    "query": query,
+                    "raw": {
+                        "type": et,
+                        "name": data.get("name") or data.get("toolName"),
+                    },
+                }
+            )
+        return out
+
+    def _run_sub_harness_tools(
+        self,
+        *,
+        sub,
+        writer: RawTrajectoryWriter,
+        subgoal: str,
+        question: str,
+        sub_budget: int,
+        token_usage_total: dict[str, int],
+        search_state: dict[str, Any] | None = None,
+        harness_rt: HarnessEpisodeRuntime | None = None,
+    ):
+        """Sub path: Harness owns the BM25 ``search`` tool loop."""
+        calls_before = len(self.bridge.calls)
+        if harness_rt is not None:
+            budget_status = harness_rt.set_search_budget(
+                session_id=sub.session_id, max_calls=sub_budget
+            )
+            writer.emit(
+                "sub_search_budget",
+                budget_status,
+                role="sub",
+                session_id=sub.session_id,
+            )
+        local_state = dict(search_state or empty_search_state(question))
+        sub_obs = {
+            "subgoal": subgoal,
+            "tool_budget_remaining": sub_budget,
+            "search_state": _obs_search_state(local_state, with_constraints=False),
+            "known_facts": [],
+            "tools": ["search", "submit_report"],
+        }
+        prompt = (
+            "BrowseComp-Plus Sub retrieval task.\n"
+            f"HARD LIMIT: call ``search`` at most {sub_budget} times.\n"
+            + SUB_HARNESS_TASK_TAIL
+            + "\n"
+            + dumps_user_json(sub_obs)
+        )
+        writer.emit(
+            "sub_input",
+            {"observation": sub_obs, "mode": "harness_tools", "step": 0},
+            role="sub",
+            session_id=sub.session_id,
+        )
+        self.progress.sub(
+            f"harness tool-loop budget={sub_budget} "
+            f"subgoal={_short_console(subgoal, 100)}"
+        )
+        sub_turn = sub.run(prompt)
+        self._accumulate_usage(token_usage_total, sub_turn.usage)
+        writer.emit(
+            "sub_output",
+            {
+                "text": sub_turn.text,
+                "backend": sub_turn.backend,
+                "latency_s": sub_turn.latency_s,
+                "usage": sub_turn.usage,
+                "error": sub_turn.error,
+                "step": 0,
+                "mode": "harness_tools",
+                "n_harness_events": len(sub_turn.harness_events or []),
+            },
+            role="sub",
+            session_id=sub.session_id,
+        )
+
+        new_calls = self.bridge.calls[calls_before:]
+        hits_all: list[dict[str, Any]] = []
+        snippet_parts: list[str] = []
+        for record in new_calls:
+            tool_payload = self.bridge.model_visible_tool_result(record)
+            writer.emit(
+                "tool_call",
+                {
+                    "name": "search",
+                    "arguments": {"query": record.query_sent},
+                    "call_id": record.call_id,
+                    "identity_ok": record.identity_ok,
+                    "via": "harness_tool",
+                },
+                role="sub",
+                session_id=sub.session_id,
+            )
+            writer.emit(
+                "tool_result",
+                tool_payload,
+                role="sub",
+                session_id=sub.session_id,
+            )
+            hits_all.extend(record.hits)
+            for h in record.hits:
+                snippet_parts.append(str(h.get("snippet") or ""))
+            self.progress.sub(
+                f"SEARCH q={_short_console(record.query_sent, 80)} "
+                f"hits={len(record.hits)}"
+            )
+
+        parsed_events = self._extract_harness_search_events(
+            list(sub_turn.harness_events or [])
+        )
+        if parsed_events:
+            writer.emit(
+                "harness_tool_events",
+                {"events": parsed_events[:50], "n": len(parsed_events)},
+                role="sub",
+                session_id=sub.session_id,
+            )
+
+        n_search = len(new_calls)
+        if n_search == 0 and sub_budget > 0 and not (sub_turn.error or "").strip():
+            writer.emit(
+                "sub_guard_force_search",
+                {"reason": "harness_no_tool_call"},
+                role="sub",
+                session_id=sub.session_id,
+            )
+            nudge = (
+                "You did not call ``search``. Call ``search`` at least once with a "
+                "3-8 keyword query, then call ``submit_report`` with grounded quotes."
+            )
+            nudge_turn = sub.run(nudge)
+            self._accumulate_usage(token_usage_total, nudge_turn.usage)
+            writer.emit(
+                "sub_output",
+                {
+                    "text": nudge_turn.text,
+                    "backend": nudge_turn.backend,
+                    "latency_s": nudge_turn.latency_s,
+                    "usage": nudge_turn.usage,
+                    "error": nudge_turn.error,
+                    "step": "0.force_search",
+                    "mode": "harness_tools",
+                },
+                role="sub",
+                session_id=sub.session_id,
+            )
+            sub_turn = nudge_turn
+            new_calls = self.bridge.calls[calls_before:]
+            for record in new_calls[n_search:]:
+                tool_payload = self.bridge.model_visible_tool_result(record)
+                writer.emit(
+                    "tool_call",
+                    {
+                        "name": "search",
+                        "arguments": {"query": record.query_sent},
+                        "call_id": record.call_id,
+                        "identity_ok": record.identity_ok,
+                        "via": "harness_tool",
+                    },
+                    role="sub",
+                    session_id=sub.session_id,
+                )
+                writer.emit(
+                    "tool_result",
+                    tool_payload,
+                    role="sub",
+                    session_id=sub.session_id,
+                )
+                hits_all.extend(record.hits)
+                for h in record.hits:
+                    snippet_parts.append(str(h.get("snippet") or ""))
+            n_search = len(new_calls)
+
+        snippet_corpus = "\n".join(snippet_parts)
+        accepted = harness_rt.get_accepted_report() if harness_rt is not None else None
+        max_submit_retries = 2
+        if accepted is None and not (sub_turn.error or "").strip():
+            for retry_i in range(max_submit_retries):
+                accepted = (
+                    harness_rt.get_accepted_report() if harness_rt is not None else None
+                )
+                if accepted is not None:
+                    break
+                last_reject = (
+                    harness_rt.get_last_reject() if harness_rt is not None else None
+                )
+                if n_search <= 0 and last_reject is None:
+                    break
+                writer.emit(
+                    "sub_submit_report_retry",
+                    {
+                        "attempt": retry_i + 1,
+                        "max_attempts": max_submit_retries,
+                        "last_reject": last_reject,
+                    },
+                    role="sub",
+                    session_id=sub.session_id,
+                )
+                retry_msg = build_submit_report_retry_prompt(
+                    subgoal=subgoal,
+                    last_reject=last_reject,
+                    snippet_corpus=snippet_corpus,
+                    attempt=retry_i + 1,
+                )
+                calls_at_retry = len(self.bridge.calls)
+                retry_turn = sub.run(retry_msg)
+                self._accumulate_usage(token_usage_total, retry_turn.usage)
+                writer.emit(
+                    "sub_output",
+                    {
+                        "text": retry_turn.text,
+                        "backend": retry_turn.backend,
+                        "latency_s": retry_turn.latency_s,
+                        "usage": retry_turn.usage,
+                        "error": retry_turn.error,
+                        "step": f"0.submit_retry_{retry_i + 1}",
+                        "mode": "harness_tools",
+                        "n_harness_events": len(retry_turn.harness_events or []),
+                    },
+                    role="sub",
+                    session_id=sub.session_id,
+                )
+                sub_turn = retry_turn
+                if (sub_turn.error or "").strip():
+                    break
+                for record in self.bridge.calls[calls_at_retry:]:
+                    tool_payload = self.bridge.model_visible_tool_result(record)
+                    writer.emit(
+                        "tool_call",
+                        {
+                            "name": "search",
+                            "arguments": {"query": record.query_sent},
+                            "call_id": record.call_id,
+                            "identity_ok": record.identity_ok,
+                            "via": "harness_tool",
+                        },
+                        role="sub",
+                        session_id=sub.session_id,
+                    )
+                    writer.emit(
+                        "tool_result",
+                        tool_payload,
+                        role="sub",
+                        session_id=sub.session_id,
+                    )
+                    hits_all.extend(record.hits)
+                    for h in record.hits:
+                        snippet_parts.append(str(h.get("snippet") or ""))
+                n_search = len(self.bridge.calls[calls_before:])
+                snippet_corpus = "\n".join(snippet_parts)
+                accepted = (
+                    harness_rt.get_accepted_report() if harness_rt is not None else None
+                )
+
+        if accepted is None and n_search > 0:
+            writer.emit(
+                "sub_guard_force_submit_report",
+                {"reason": "no_accepted_submit_report", "after_retry": max_submit_retries},
+                role="sub",
+                session_id=sub.session_id,
+            )
+
+        snippet_corpus = "\n".join(snippet_parts)
+        if accepted is not None:
+            report = self._report_from_accepted_dict(accepted, default_subgoal=subgoal)
+            writer.emit(
+                "sub_report",
+                {
+                    **report.to_dict(),
+                    "report_grounded": True,
+                    "via": "submit_report_tool",
+                },
+                role="sub",
+                session_id=sub.session_id,
+            )
+            self.progress.sub(
+                f"submit_report OK finding={_short_console(report.answer_or_finding, 80)}"
+            )
+            return report, n_search, hits_all, snippet_corpus
+
+        # Fallback: parse free text (usually weak); keep for diagnostics.
+        report = self._finalize_sub_report(
+            sub=sub,
+            writer=writer,
+            token_usage_total=token_usage_total,
+            text=sub_turn.text,
+            subgoal=subgoal,
+            assess_dec=None,
+            search_history=[
+                {"query": c.query_sent, "n_hits": len(c.hits)} for c in new_calls
+            ],
+            snippet_corpus=snippet_corpus,
+            step="harness_tools.final_fallback_text",
+        )
+        return report, n_search, hits_all, snippet_corpus
+
+    @staticmethod
+    def _report_from_accepted_dict(
+        accepted: dict[str, Any], *, default_subgoal: str
+    ) -> SubReportNative:
+        from native_ma.protocol import EvidenceItem
+
+        ev_items: list[EvidenceItem] = []
+        for i, e in enumerate(accepted.get("evidence") or []):
+            if not isinstance(e, dict):
+                continue
+            ev_items.append(
+                EvidenceItem(
+                    doc_id=str(e.get("doc_id") or ""),
+                    title=str(e.get("title") or ""),
+                    quote_or_snippet=str(e.get("quote_or_snippet") or ""),
+                    source_rank=int(e.get("source_rank") or i),
+                )
+            )
+        return SubReportNative(
+            subgoal=str(accepted.get("subgoal") or default_subgoal),
+            status=str(accepted.get("status") or "PARTIAL"),
+            answer_or_finding=str(accepted.get("answer_or_finding") or ""),
+            evidence=ev_items,
+            remaining_uncertainty=str(accepted.get("remaining_uncertainty") or ""),
+            suggested_next_hop=str(accepted.get("suggested_next_hop") or ""),
+            claims=[str(c) for c in (accepted.get("claims") or []) if str(c).strip()],
+            sources=[str(s) for s in (accepted.get("sources") or []) if str(s).strip()],
+        )
+
+    def _run_sub_prompt_loop(
+        self,
+        *,
+        sub,
+        writer: RawTrajectoryWriter,
+        subgoal: str,
+        question: str,
+        sub_budget: int,
+        token_usage_total: dict[str, int],
+        search_state: dict[str, Any] | None = None,
+    ):
+        """Legacy Sub path: prompt-JSON SEARCH loop (MiniMax-direct / ablation)."""
         search_history: list[dict[str, Any]] = []
         hits_all: list[dict[str, Any]] = []
         snippet_corpus_parts: list[str] = []
@@ -648,6 +1118,11 @@ class NativeMARunner:
             )
             sub_turn = sub.run(prompt)
             self._accumulate_usage(token_usage_total, sub_turn.usage)
+            self.progress.sub(
+                f"step={step} reply backend={sub_turn.backend} "
+                f"latency={sub_turn.latency_s:.1f}s "
+                f"text={_short_console(sub_turn.text)}"
+            )
             writer.emit(
                 "sub_output",
                 {
@@ -847,6 +1322,10 @@ class NativeMARunner:
             record = self.bridge.search(decision.query)
             n_search += 1
             hits_all.extend(record.hits)
+            self.progress.sub(
+                f"SEARCH q={_short_console(decision.query, 80)} "
+                f"hits={len(record.hits)} n_search={n_search}"
+            )
             for h in record.hits:
                 sn = str(h.get("snippet") or "")
                 if sn:
@@ -1079,11 +1558,15 @@ class NativeMARunner:
         force_obs["force_answer"] = True
         force_obs["search_state"] = _obs_search_state(search_state)
         force_user = (
-            "Budget exhausted. You MUST ANSWER now using Sub reports only. "
-            'Output {"act_type":"ANSWER","answer":"<succinct Exact Answer span>"}. '
-            "Prefer a concrete name/title/number from claims/evidence; "
-            "avoid long explanations or reasoning prose.\n"
+            "Budget exhausted. You MUST ANSWER now. "
+            "Reason over Sub claims/evidence, then output ONLY a succinct Exact Answer "
+            "(name/title/date/number/short phrase) supported by those reports — "
+            "not a copied paragraph. "
+            'Output {"act_type":"ANSWER","answer":"<succinct Exact Answer>"}.\n'
             + dumps_user_json(force_obs)
+        )
+        self.progress.main(
+            f"force ANSWER with {len(reports_for_main)} full reports …"
         )
         if self.main_reset_harness_each_round:
             harness_sid = main.reset_conversation(reason="force_answer")
@@ -1121,6 +1604,7 @@ class NativeMARunner:
         )
         force_act = parse_main_action_native(force_turn.text)
         answer = self._clean_final_answer(force_act.answer, reports_for_main)
+        self.progress.main(f"force ANSWER → {_short_console(answer, 80)}")
         if force_act.act_type != "ANSWER" or not answer:
             answer = guess or "unknown"
             force_act = MainActionNative(

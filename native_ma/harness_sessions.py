@@ -11,13 +11,18 @@ from pathlib import Path
 from typing import Any, Optional
 
 from native_ma.minimax_client import MiniMaxClient
+from native_ma.progress import Progress
 from native_ma.protocol import MAIN_SYSTEM_PROMPT, SUB_SYSTEM_PROMPT, strip_think_blocks
 from native_ma.versions_util import load_versions_lock
 
 HARNESS_CONFIG_DIR = Path(__file__).resolve().parent / "harness_config"
 DEFAULT_CORDIS = HARNESS_CONFIG_DIR / "cordis.minimax.yml"
+SUB_CORDIS = HARNESS_CONFIG_DIR / "cordis.minimax.sub.yml"
 SPAWN_CORDIS = HARNESS_CONFIG_DIR / "cordis.minimax.spawn.yml"
 DEFAULT_SETTINGS = HARNESS_CONFIG_DIR / "settings.minimax.yaml"
+BM25_SEARCH_PLUGIN = (
+    Path(__file__).resolve().parent / "harness_plugins" / "bm25_search" / "index.js"
+)
 DEFAULT_PROVIDER = "minimax"
 
 _JSON_RETRY_MSG = (
@@ -55,19 +60,42 @@ def _build_harness(
         settings_dst.write_text(
             DEFAULT_SETTINGS.read_text(encoding="utf-8"), encoding="utf-8"
         )
+    # Ensure headless permission preset exists (append if missing).
+    try:
+        cur = settings_dst.read_text(encoding="utf-8") if settings_dst.exists() else ""
+        if "defaultPreset:" not in cur and "permission:" not in cur:
+            with settings_dst.open("a", encoding="utf-8") as f:
+                f.write("\npermission:\n  defaultPreset: danger-full-access\n")
+    except OSError:
+        pass
 
     ws = workspace or (session_root / "ws" / role)
     ws.mkdir(parents=True, exist_ok=True)
+    # Headless tool runs must not block on interactive approval.
+    permission_mode = (
+        os.environ.get("DSH_PERMISSION_MODE") or "danger-full-access"
+    ).strip()
     env = {
         "DSH_HOME": str(dsh_home.resolve()),
         "DSH_MODEL": model,
         "DSH_SYSTEM_PROMPT": system_prompt,
         "DSH_PROVIDER": harness_provider,
+        "DSH_PERMISSION_MODE": permission_mode,
         "MINIMAX_API_KEY": api_key,
         "MINIMAX_BASE_URL": base_url,
         "MINIMAX_MODEL": model,
         "OPENAI_API_KEY": os.environ.get("OPENAI_API_KEY", "sk-dummy"),
     }
+    # Sub cordis resolves the local BM25 search plugin + sidecar URL via env.
+    if os.environ.get("NATIVE_MA_BM25_URL"):
+        env["NATIVE_MA_BM25_URL"] = os.environ["NATIVE_MA_BM25_URL"]
+    plugin_path = os.environ.get("NATIVE_MA_BM25_PLUGIN") or str(
+        BM25_SEARCH_PLUGIN.resolve()
+    )
+    if Path(plugin_path).is_file():
+        env["NATIVE_MA_BM25_PLUGIN"] = plugin_path
+    # Longer timeout when Sub may multi-hop tools inside one harness.run().
+    default_timeout = "600" if "sub" in cordis_path.name else "120"
     config = DeepSeekHarnessConfig(
         provider=harness_provider,
         model=model,
@@ -77,7 +105,7 @@ def _build_harness(
         cordis=str(cordis_path.resolve()),
         env=env,
         request_timeout_seconds=float(
-            os.environ.get("DSH_REQUEST_TIMEOUT_SECONDS") or 120
+            os.environ.get("DSH_REQUEST_TIMEOUT_SECONDS") or default_timeout
         ),
     )
     return DeepSeekHarness(config)
@@ -125,6 +153,7 @@ class AgentSession:
         spawn_seq: int | None = None,
         spawn_subgoal: str | None = None,
         harness_mode: str = "direct",
+        progress: Progress | None = None,
     ):
         self.role = role
         self.system_prompt = system_prompt
@@ -135,6 +164,7 @@ class AgentSession:
         self.harness_mode = harness_mode
         self.persistent_harness = persistent_harness
         self.owns_harness = owns_harness
+        self.progress = progress or Progress(enabled=False)
         self.session_root = Path(session_root)
         self.session_root.mkdir(parents=True, exist_ok=True)
         self.model = model or os.environ.get("MINIMAX_MODEL") or "MiniMax-M3"
@@ -281,7 +311,27 @@ class AgentSession:
     def _harness_invoke(self, user_text: str) -> tuple[str, list[Any], Any, str]:
         self._turn_seq += 1
         harness_sid = self._harness_session_id()
-        result = self._harness.run(user_text, session_id=harness_sid)
+        self.progress.log(
+            f"[{self.role}] harness.run session={harness_sid} …"
+        )
+
+        def _on_notification(notification: Any) -> None:
+            try:
+                method = getattr(notification, "method", None)
+                payload = getattr(notification, "payload", None) or {}
+                if method != "session.event":
+                    return
+                event = payload.get("event")
+                if isinstance(event, dict):
+                    self.progress.harness_event(self.role, event)
+            except Exception:
+                return
+
+        result = self._harness.run(
+            user_text,
+            session_id=harness_sid,
+            on_notification=_on_notification,
+        )
         raw_text = str(getattr(result, "final_response", None) or "")
         events = list(getattr(result, "events", None) or [])
         finish = getattr(result, "finish_reason", None)
@@ -329,10 +379,37 @@ class AgentSession:
                 raw_text, events, finish, harness_sid = self._harness_invoke(user_text)
                 visible = self._visible_assistant_text(raw_text)
                 json_retried = False
-                if self._needs_json_retry(raw_text, visible):
+                if (
+                    self.harness_mode != "tool_search"
+                    and self._needs_json_retry(raw_text, visible)
+                ):
                     self._log_and_queue_json_retry()
                     raw_text, events, finish, harness_sid = self._harness_invoke(
                         _JSON_RETRY_MSG
+                    )
+                    visible = self._visible_assistant_text(raw_text)
+                    json_retried = True
+                elif (
+                    self.harness_mode == "tool_search"
+                    and self._needs_json_retry(raw_text, visible)
+                ):
+                    # Tool-loop path: ask for REPORT JSON, not fake SEARCH JSON.
+                    report_retry = (
+                        "Your last reply had no final answer text. "
+                        "If you still need evidence, call the search tool. "
+                        "Otherwise output ONLY the REPORT JSON object."
+                    )
+                    self.messages.append({"role": "user", "content": report_retry})
+                    self._write_msg_log(
+                        {
+                            "event": "user",
+                            "content": report_retry,
+                            "json_retry": True,
+                            "mode": "tool_search",
+                        }
+                    )
+                    raw_text, events, finish, harness_sid = self._harness_invoke(
+                        report_retry
                     )
                     visible = self._visible_assistant_text(raw_text)
                     json_retried = True

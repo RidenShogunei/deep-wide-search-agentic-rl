@@ -1,0 +1,20 @@
+# Main LoRA SFT — native_ma v14 EM=1 planner traces (filtered, conservative)
+role: main
+data_path: trajectories/native_ma/train_full_v14_dsh/filtered_sft/derived_sft_em_main.jsonl
+output_dir: checkpoints/bc_main_native_ma_v14
+model_path: /home/jinxu/.cache/huggingface/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a
+model_name_or_path: Qwen/Qwen3.5-9B
+lora_rank: 8
+lora_alpha: 16
+lora_dropout: 0.0
+learning_rate: 1.0e-4
+batch_size: 1
+max_length: 3072
+max_samples: 100000
+max_steps: 600
+assistant_only: true
+expand_assistant_turns: true
+reinforce_main_answer_prompt: true
+bf16: true
+seed: 42
+device: cuda

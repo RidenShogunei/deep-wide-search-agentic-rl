@@ -8,6 +8,7 @@ from native_ma.protocol import (
     parse_main_action_native,
     parse_sub_report_native,
     parse_sub_search_decision,
+    is_good_main_answer_span,
 )
 
 
@@ -24,6 +25,24 @@ def test_parse_main_answer_with_think():
     act = parse_main_action_native(text)
     assert act.act_type == "ANSWER"
     assert act.answer == "42"
+
+
+def test_parse_main_answer_exact_answer_bc_plus():
+    text = (
+        '```json\n{"action":"ANSWER","exact_answer":"February 9, 2021",'
+        '"supporting_evidence":"..."}\n```'
+    )
+    act = parse_main_action_native(text)
+    assert act.act_type == "ANSWER"
+    assert act.answer == "February 9, 2021"
+
+
+def test_is_good_main_answer_span_rejects_prose():
+    assert is_good_main_answer_span("Mountain View")
+    assert not is_good_main_answer_span(
+        "revenue in excess of US$46 billion in its fiscal year 2022"
+    )
+    assert not is_good_main_answer_span("")
 
 
 def test_parse_search_and_report():

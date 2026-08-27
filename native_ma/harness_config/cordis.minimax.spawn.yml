@@ -1,6 +1,7 @@
 # Native-MA Harness: MiniMax via llm-pi-ai + in-process subagent spawn.
-# Extends cordis.minimax.yml with subagent plugins (still no bash/fs tools).
-# BM25 search remains outside Harness (native_ma runner injects tool results).
+# ONLY for scripts/native_ma/smoke_harness_spawn.py (Harness-native subagent smoke).
+# Production native_ma episodes MUST use cordis.minimax.yml (no tool-subagent):
+# Python owns SPAWN → BM25; exposing Harness subagent/skill/job tools confuses Main.
 
 - id: sdk-jsonrpc-server
   name: '@deepseek-ai/dsh-sdk-jsonrpc-server'

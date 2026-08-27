@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+
 from native_ma.protocol import (
+    MAIN_OBS_FULL_REPORTS_MAX_CHARS,
     main_observation_payload,
     partition_main_reports_for_observation,
     summarize_report_entry_for_history,
@@ -43,18 +46,35 @@ def test_summarize_omits_evidence_quotes():
     assert summary["round"] == 0
 
 
-def test_partition_latest_full_older_summarized():
+def test_partition_keeps_small_reports_all_full():
+    """Under budget: no compression (threshold policy)."""
     r1 = _entry(subgoal="hop1", finding="A")
     r2 = _entry(subgoal="hop2", finding="B")
     visible, history = partition_main_reports_for_observation([r1, r2])
-    assert len(visible) == 1
-    assert visible[0]["report"]["answer_or_finding"] == "B"
-    assert len(history) == 1
+    assert len(visible) == 2
+    assert history == []
+    assert visible[0]["report"]["answer_or_finding"] == "A"
+    assert visible[1]["report"]["answer_or_finding"] == "B"
+
+
+def test_partition_compresses_oldest_when_over_budget():
+    fat_quote = "x" * (MAIN_OBS_FULL_REPORTS_MAX_CHARS // 2 + 200)
+    r1 = _entry(subgoal="hop1", finding="A", evidence_quote=fat_quote)
+    r2 = _entry(subgoal="hop2", finding="B", evidence_quote=fat_quote)
+    r3 = _entry(subgoal="hop3", finding="C", evidence_quote=fat_quote)
+    assert len(json.dumps([r1, r2, r3], ensure_ascii=False)) > MAIN_OBS_FULL_REPORTS_MAX_CHARS
+    visible, history = partition_main_reports_for_observation([r1, r2, r3])
+    assert history, "expected oldest reports to be summarized"
     assert history[0]["answer_or_finding"] == "A"
-    assert history[0]["subgoal"] == "hop1"
+    assert "evidence" not in history[0]
+    assert visible
+    assert visible[-1]["report"]["answer_or_finding"] == "C"
+    assert len(json.dumps(visible, ensure_ascii=False)) <= MAIN_OBS_FULL_REPORTS_MAX_CHARS or len(
+        visible
+    ) == 1
 
 
-def test_partition_include_all_full_for_force_answer():
+def test_partition_include_all_full_when_under_budget():
     r1 = _entry(subgoal="hop1", finding="A")
     r2 = _entry(subgoal="hop2", finding="B")
     visible, history = partition_main_reports_for_observation(
@@ -64,7 +84,7 @@ def test_partition_include_all_full_for_force_answer():
     assert history == []
 
 
-def test_main_observation_payload_auto_partitions():
+def test_main_observation_payload_under_budget_keeps_all_full():
     reports = [
         _entry(subgoal="hop1", finding="A"),
         _entry(subgoal="hop2", finding="B"),
@@ -75,13 +95,11 @@ def test_main_observation_payload_auto_partitions():
         budget=4,
         round_id=2,
     )
-    assert len(obs["reports"]) == 1
-    assert obs["reports"][0]["report"]["answer_or_finding"] == "B"
-    assert len(obs["history_summary"]) == 1
-    assert obs["history_summary"][0]["answer_or_finding"] == "A"
+    assert len(obs["reports"]) == 2
+    assert obs["history_summary"] == []
 
 
-def test_main_observation_payload_force_answer_keeps_all_full():
+def test_main_observation_payload_force_answer_keeps_all_full_when_small():
     reports = [
         _entry(subgoal="hop1", finding="A"),
         _entry(subgoal="hop2", finding="B"),

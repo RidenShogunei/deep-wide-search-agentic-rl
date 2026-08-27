@@ -1,0 +1,19 @@
+# Sub LoRA SFT — native_ma v14 DSH tool-call traces (filtered)
+role: sub
+data_path: trajectories/native_ma/train_full_v14_dsh/filtered_sft/derived_sft_sub.jsonl
+output_dir: checkpoints/bc_sub_native_ma_v14
+model_path: /home/jinxu/.cache/huggingface/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a
+model_name_or_path: Qwen/Qwen3.5-9B
+lora_rank: 8
+lora_alpha: 16
+lora_dropout: 0.0
+learning_rate: 1.0e-4
+batch_size: 1
+max_length: 4096
+max_samples: 100000
+max_steps: 2500
+assistant_only: true
+expand_assistant_turns: true
+bf16: true
+seed: 42
+device: cuda

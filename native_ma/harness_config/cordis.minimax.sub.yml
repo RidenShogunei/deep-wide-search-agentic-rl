@@ -1,0 +1,60 @@
+# Sub-agent composition: MiniMax + tools registry + BM25 ``search`` tool.
+# Main planner keeps cordis.minimax.yml (tool-free). SPAWN remains Python-owned.
+#
+# At launch, HarnessEpisodeRuntime rewrites NATIVE_MA_BM25_PLUGIN into an absolute
+# path in a generated cordis copy. Requires:
+#   NATIVE_MA_BM25_URL=http://127.0.0.1:<port>
+#   DSH_PERMISSION_MODE=danger-full-access
+
+- id: sdk-jsonrpc-server
+  name: '@deepseek-ai/dsh-sdk-jsonrpc-server'
+
+- id: agent-core
+  name: '@deepseek-ai/dsh-agent-spine-demo'
+  config:
+    workspaceContext:
+      maxBytes: 65536
+
+- id: llm-deepseek
+  name: '@deepseek-ai/dsh-llm-deepseek'
+
+- id: llm-pi-ai
+  name: '@deepseek-ai/dsh-llm-pi-ai'
+  config:
+    providers:
+      minimax:
+        displayName: MiniMax
+        apiKeyEnv: MINIMAX_API_KEY
+        api: openai-completions
+        baseURL: !!js process.env.MINIMAX_BASE_URL ?? 'https://api.minimaxi.com/v1'
+        compat:
+          supportsDeveloperRole: false
+          maxTokensField: max_tokens
+        models:
+          - id: MiniMax-M3
+            name: MiniMax-M3
+            contextWindow: 204800
+            maxTokens: 8192
+          - id: MiniMax-M2.5
+            name: MiniMax-M2.5
+            contextWindow: 204800
+            maxTokens: 8192
+
+- id: sessions
+  name: '@deepseek-ai/dsh-session-persistence-jsonl'
+  config:
+    root: !!js process.env.DSH_SESSION_ROOT ?? './.sessions'
+
+- id: session-checkpoints
+  name: '@deepseek-ai/dsh-session-checkpoint-policy'
+
+# Tool registry (required before any model-facing tool plugin).
+- id: tools
+  name: '@deepseek-ai/dsh-tools'
+  config:
+    mode: native
+
+# Local Cordis plugin: model-facing ``search`` → BM25 sidecar.
+# PLACEHOLDER_BM25_PLUGIN_PATH is replaced with an absolute path at episode start.
+- id: native-ma-bm25-search
+  name: PLACEHOLDER_BM25_PLUGIN_PATH

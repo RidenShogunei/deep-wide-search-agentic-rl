@@ -27,3 +27,14 @@ def test_spawn_cordis_exists_and_extends_minimax():
     assert "MINIMAX_API_KEY" in text
     assert "provider: spawn" in text
     assert "dsh-tool-subagent" not in base
+
+
+def test_production_cordis_has_no_harness_delegation_tools():
+    """Main/Sub episodes must not expose Harness subagent/skill tools to the model."""
+    base = _read_cordis(DEFAULT_CORDIS)
+    for banned in (
+        "dsh-tool-subagent",
+        "dsh-subagent-spawn-in-process",
+        "dsh-subagent",
+    ):
+        assert banned not in base, f"production cordis must not include {banned}"

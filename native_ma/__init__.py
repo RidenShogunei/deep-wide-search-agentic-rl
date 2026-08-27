@@ -5,7 +5,7 @@ from __future__ import annotations
 from native_ma.protocol import PROMPT_SCHEMA_VERSION
 
 SCHEMA_VERSION = "native_ma.raw.v1"
-CONVERTER_VERSION = "native_ma.convert.v1"
+CONVERTER_VERSION = "native_ma.convert.v3"
 
 __all__ = [
     "SCHEMA_VERSION",

@@ -1,6 +1,5 @@
-# Native-MA Harness composition: SDK spine + MiniMax via llm-pi-ai.
-# BM25 search is owned by native_ma (outside Harness), so this composition
-# omits bash/fs model tools to avoid tool-approval hangs on JSON turns.
+# Main planner cordis: tool-free (no search / subagent / bash).
+# Sub BM25 runs on cordis.minimax.sub.yml via Cordis plugin → HTTP sidecar → BM25Bridge.
 
 - id: sdk-jsonrpc-server
   name: '@deepseek-ai/dsh-sdk-jsonrpc-server'

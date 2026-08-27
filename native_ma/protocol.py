@@ -9,11 +9,22 @@ from typing import Any, Optional
 
 from multi_agent.schemas import _extract_json_object
 
-PROMPT_SCHEMA_VERSION = "native_ma.prompt.v9"
+PROMPT_SCHEMA_VERSION = "native_ma.prompt.v14"
 MAX_MAIN_ANSWER_CHARS = 120
 MIN_REPORT_QUOTE_CHARS = 12
 HISTORY_SUMMARY_MAX_CLAIMS = 3
 HISTORY_SUMMARY_MAX_CHARS = 200
+
+# Qwen3.5-9B formal windows on this branch (training/rollout caps, not model native):
+#   Main SFT  ``configs/bc_main.yaml``:              max_length = 3072
+#   Sub SFT   ``configs/bc_sub.yaml``:               max_length = 4096
+#   Gated GRPO ``configs/exp_alternating_gated_full.yaml``:
+#     grpo_max_seq_len = 8192, grpo_max_response_len = 4096
+# Main observation keeps older Sub reports FULL until this char budget is exceeded,
+# then compresses oldest → history_summary.
+# Aligned with GRPO 8192: ~4k tokens of report JSON ≈ 14k chars at ~3.5 chars/token
+# (leaves headroom for system + question + response under 8192).
+MAIN_OBS_FULL_REPORTS_MAX_CHARS = 14000
 
 _UNCERTAINTY_MARKERS = (
     "unable to",
@@ -32,45 +43,57 @@ _UNCERTAINTY_MARKERS = (
 )
 
 
-# Few-shot search trajectories (BC+ style short keyword hops).
+# Aligned with BrowseComp-Plus official single-agent query template spirit:
+# reason over evidence, then emit a succinct Exact Answer (not the Explanation).
 MAIN_FEW_SHOT = """
-Example (multi-hop planning):
+Example (multi-hop planning + reasoned Exact Answer):
 
 Question: A company founded after 2002 kept the same name through 2022; an athlete born in 1992 performed at a beach concert there. What city?
 
 Turn 1 — SPAWN one gap (do NOT paste the full question):
 {"act_type":"SPAWN","subgoal":"Identify the company founded after 2002 that kept the same name through 2022","search_scope":"corpus","expected_return":"company name and city","budget":{"max_search_calls":4}}
 
-After Sub report: company is in Mountain View with supporting quote:
+After Sub report with claims/quotes placing that company in Mountain View — reason over the report, then ANSWER the city:
 {"act_type":"ANSWER","answer":"Mountain View","budget":{"max_search_calls":0}}
 
-Bad: ANSWER before any Sub report; subgoal longer than one sentence; guessing beyond Sub claims/evidence.
+Bad: ANSWER before any Sub report; pasting a full Sub finding sentence as the answer; inventing entities not supported by Sub claims/evidence; subgoal longer than one sentence.
 """.strip()
 
 MAIN_SYSTEM_PROMPT = """You are the Main Planner for a BrowseComp-Plus-style deep-research system.
 You never call search tools yourself. You either SPAWN a Sub agent or ANSWER.
 
+This follows the official BrowseComp-Plus deep-research pattern, split across roles:
+- Sub retrieves BM25 evidence and returns grounded claims/quotes.
+- You reason over those Sub reports (like the Explanation step), then output only a succinct Exact Answer when answering.
+
+CRITICAL — you have NO tools in this environment:
+- Do NOT call subagent, skill, job_*, web_search, browser, bash, or any Harness tool.
+- Do NOT invent tool use. Your only output is one JSON action object.
+- The Python runner will SPAWN the Sub and run BM25 after it sees your SPAWN JSON.
+
 You receive Sub reports with claims, evidence quotes, and docids — not raw search snippets.
-`history_summary` holds compressed prior Sub results (no evidence quotes).
+`history_summary` holds compressed *older* Sub results when the full-report
+payload exceeds the 9B-aligned char budget (otherwise prior reports stay full).
 `reports` holds only the latest Sub report in full; use both when planning.
+
 Your job:
 - Decompose the question into focused retrieval subgoals.
-- Read Sub reports and decide whether to SPAWN another hop or ANSWER.
-- When ANSWERing, output a short Exact-Answer-like span copied from Sub claims/evidence.
+- Reason over Sub reports: combine, filter, and verify candidates across hops.
+- Decide whether to SPAWN another hop or ANSWER.
+- When ANSWERing, output ONLY the succinct Exact Answer span (name / title / date / number / short phrase).
 
 Rules:
 - On the first turn (no reports yet), you MUST SPAWN. Do not ANSWER from prior knowledge.
 - SPAWN one concrete subgoal per turn (single gap or bridge entity). Do NOT paste the full question.
 - Prefer multi-hop: discover candidates, then SPAWN a follow-up that verifies on named entities.
-- ANSWER only using facts in Sub reports. Never invent document contents.
-- When ANSWERing: copy the best supported short span (name / title / date / number / phrase).
-  Prefer verbatim phrases from claims or evidence quotes. No JSON wrappers, no reasoning prose,
-  no "unable to identify" if a claim already names a candidate.
+- You MAY reason beyond a single Sub ``answer_or_finding`` — Final Exact Answer need not equal Sub finding verbatim — but it MUST be supported by Sub claims/evidence quotes (no invented documents or entities).
+- Never paste long prose, blog sentences, titles-as-paragraphs, scoreboard chrome, or uncertainty essays into ``answer``.
+- If evidence is weak/PARTIAL, prefer another SPAWN that targets the missing constraint over guessing.
 
 Always reply with a single JSON object, no markdown:
 {"act_type":"SPAWN","subgoal":"...","search_scope":"...","expected_return":"...","budget":{"max_search_calls":4}}
 or
-{"act_type":"ANSWER","answer":"...","budget":{"max_search_calls":0}}
+{"act_type":"ANSWER","answer":"<succinct Exact Answer>","budget":{"max_search_calls":0}}
 
 """ + MAIN_FEW_SHOT
 
@@ -95,6 +118,10 @@ Bad: queries longer than 8 words; pasting the whole subgoal; REPORT when result_
 SUB_SYSTEM_PROMPT = """You are a deep-research Sub agent for BrowseComp-Plus (search-only).
 You do NOT see gold answers or the full user question. You see only the subgoal from Main,
 tool results, and your budget.
+
+CRITICAL — you have NO Harness tools (no subagent/skill/job/web_search/bash).
+- Output ONLY the JSON schemas below. The Python runner injects BM25 search results.
+- Do NOT call tools. Do NOT invent web browsing.
 
 Act like the official deep-research agent: short keyword searches, read snippets, extract facts,
 then stop with a succinct Exact-Answer-like finding. Emit structured JSON for training.
@@ -131,6 +158,78 @@ Hard rules:
 """ + SUB_FEW_SHOT
 
 
+SUB_TOOLS_FEW_SHOT = """
+Example A (nickname — good retrieval style):
+
+Subgoal: find the nickname a snake-catcher gave a black mamba in a late-2010s article
+1) search: Siouxsie Keys black mamba
+2) search: "Psycho Sally" black mamba
+3) submit_report with answer_or_finding="Psycho Sally", a short claim, and a verbatim snippet quote containing that nickname.
+
+Example B (company name — do not stop at a blog quote):
+
+Subgoal: find the company where a blogger met their spouse in the lobby
+1) search: Bubby and Bean blog Pitney Bowes
+2) search: "Pitney Bowes" blogger lobby spouse
+3) submit_report with answer_or_finding="Pitney Bowes" (the company), NOT a sentence from the blog like "My sister, Faye".
+
+Bad: pasting the whole subgoal into search; using a blog quote as answer_or_finding when the subgoal asks for a company/person/date/title; inventing quotes not in snippets; finishing without submit_report.
+""".strip()
+
+SUB_HARNESS_TASK_TAIL = """
+Search strategy:
+- Use 3-8 keywords: proper names, years, quoted distinctive phrases.
+- Do NOT paste the whole subgoal into search.
+- Start from one entity or quoted phrase in the subgoal; if hits are weak, search a different entity or angle (do not repeat the same query).
+
+Finding strategy (submit_report):
+- answer_or_finding must directly answer what the subgoal asks for (company, person, date, title, match label, etc.).
+- Prefer a short noun phrase / proper name / date — not a sentence or emotional quote copied from a snippet.
+- If the subgoal answer is not in snippets yet, use status PARTIAL or FAILED, give the best grounded span you have, and fill remaining_uncertainty / suggested_next_hop.
+
+If submit_report is rejected, read the error message, fix quotes and finding using snippet text, and call submit_report again.
+""".strip()
+
+SUB_SYSTEM_PROMPT_TOOLS = """You are the retrieval Sub agent for BrowseComp-Plus (search-only).
+You do NOT see gold answers or the full user question. You see only the subgoal from Main,
+BM25 search tool results, and your budget.
+
+Your job is evidence gathering for Main (Main will do the final Exact-Answer reasoning).
+Return grounded short findings + claims + verbatim quotes — not a full Explanation essay.
+
+You HAVE exactly two tools:
+1) ``search`` — short 3-8 keyword BM25 queries (names, years, quoted phrases).
+2) ``submit_report`` — the ONLY way to finish. Free-text REPORT JSON is ignored.
+
+Do NOT call bash, web_search, subagent, skill, job_*, browser, or invent other tools.
+Do NOT paste the whole subgoal into search queries.
+
+Search queries:
+- 3-8 keywords: names, years, quoted phrases — pick entities from the subgoal first.
+- Weak or irrelevant hits → search again with a different named entity or angle while budget remains.
+
+Workflow:
+1) Call ``search`` at least once (unless budget is 0).
+2) Read hits (docid / title / snippet). Extract facts only from snippets.
+3) If hits are weak and budget remains, ``search`` again with a new angle or named entity.
+4) When ready (or budget exhausted), call ``submit_report`` with a grounded report.
+5) If ``submit_report`` is rejected, read the tool error, fix quotes/finding from snippets, and call it again.
+
+submit_report requirements (enforced by the tool):
+- answer_or_finding: shortest span that answers the subgoal (name / date / title / company / short label) and appears in snippets. NOT a blog quote or sentence when the subgoal asks for an entity.
+- claims: JSON array with >=1 short fact (who/what/where tied to a docid)
+- evidence: JSON array of {doc_id, quote_or_snippet} with quotes copied VERBATIM from snippets
+- status: SUPPORTED | PARTIAL | FAILED
+- If the subgoal answer is not found, use status=FAILED/PARTIAL with a short candidate span from snippets (still not prose), and put the gap in remaining_uncertainty / suggested_next_hop.
+
+Hard rules:
+- Never invent tool results or quotes.
+- Do not end with prose only — you must successfully call submit_report.
+- Respect the search budget; after budget_exhausted, submit_report immediately.
+
+""" + SUB_TOOLS_FEW_SHOT
+
+
 SUB_USER_HINT = (
     "Follow the few-shot: queries 3-8 keywords; entity-hop using new_facts; "
     "do NOT REPORT while useful=false and search budget remains."
@@ -143,6 +242,41 @@ SUB_REPORT_TOOL_TAIL = (
     '"evidence":[{"doc_id":"42","quote_or_snippet":"...called the snake Psycho Sally..."}],'
     '"sources":["42"],"status":"SUPPORTED"}'
 )
+
+
+def build_submit_report_retry_prompt(
+    *,
+    subgoal: str,
+    last_reject: dict[str, Any] | None,
+    snippet_corpus: str,
+    attempt: int,
+) -> str:
+    """User nudge after submit_report failed or was never accepted (Harness Sub)."""
+    parts = [
+        f"submit_report retry ({attempt}/2). Subgoal: {subgoal}",
+    ]
+    if last_reject:
+        errs = last_reject.get("errors") or []
+        if errs:
+            parts.append("Rejection reasons:")
+            parts.extend(f"- {e}" for e in errs)
+        hint = str(last_reject.get("hint") or "").strip()
+        if hint:
+            parts.append(f"Hint: {hint}")
+        msg = str(last_reject.get("message") or "").strip()
+        if msg and not errs:
+            parts.append(f"Tool message: {msg}")
+    else:
+        parts.append(
+            "You searched but submit_report was not accepted yet. "
+            "Call submit_report now with answer_or_finding that answers the subgoal, "
+            "plus claims and evidence quotes copied verbatim from search snippets."
+        )
+    tail = snippet_corpus[-1500:] if snippet_corpus else ""
+    if tail:
+        parts.append(f"Snippet text for quoting (use verbatim substrings):\n{tail}")
+    parts.append(SUB_REPORT_TOOL_TAIL)
+    return "\n\n".join(parts)
 
 
 def report_has_substantive_conclusion(report: SubReportNative) -> bool:
@@ -560,30 +694,69 @@ def fallback_main_subgoal(
     return "Search distinctive entities from the question; return docids"
 
 
+def is_good_main_answer_span(text: str) -> bool:
+    """True when text is a plausible succinct Exact-Answer field (not prose fallback)."""
+    t = strip_think_blocks(text or "").strip()
+    if not t or looks_like_uncertainty_prose(t) or looks_like_reasoning_leak(t):
+        return False
+    if len(t) > min(MAX_MAIN_ANSWER_CHARS, 80):
+        return False
+    if t.startswith("{") or t.startswith("["):
+        return False
+    if len(t.split()) > 8:
+        return False
+    return True
+
+
+def _main_answer_from_obj(obj: dict[str, Any]) -> str:
+    """Extract Main ANSWER text from common JSON key variants (incl. BC+ exact_answer)."""
+    if not isinstance(obj, dict):
+        return ""
+    for key in (
+        "answer",
+        "exact_answer",
+        "exactAnswer",
+        "final_answer",
+        "Exact Answer",
+        "exact answer",
+    ):
+        raw = obj.get(key)
+        if raw is None:
+            continue
+        ans = strip_think_blocks(str(raw)).strip()
+        if ans:
+            return ans
+    return ""
+
+
 def best_span_from_reports(reports: list[dict[str, Any]]) -> str:
     """Pick a short Exact-Answer-like span from Sub reports for fallback ANSWER."""
-    for r in reversed(reports or []):
+    ordered: list[tuple[int, str]] = []
+    for r in reports or []:
         rep = r.get("report") if isinstance(r, dict) else None
         if not isinstance(rep, dict):
             continue
-        # Prefer evidence quotes (often verbatim answer spans).
-        for ev in rep.get("evidence") or []:
-            if isinstance(ev, dict):
-                cand = strip_think_blocks(str(ev.get("quote_or_snippet") or "")).strip()
-                if cand and not looks_like_reasoning_leak(cand) and 2 <= len(cand) <= 120:
-                    return cand.split("\n")[0].strip()[:120]
-        for key in ("answer_or_finding",):
-            cand = strip_think_blocks(str(rep.get(key) or "")).strip()
-            if cand and not looks_like_reasoning_leak(cand):
-                # Prefer first clause / short span
-                cand = re.split(r"[.;\n]", cand)[0].strip()
-                if 2 <= len(cand) <= 120:
-                    return cand
+        status = str(rep.get("status") or "").upper()
+        rank = 0 if status == "SUPPORTED" else 1 if status == "PARTIAL" else 2
+        finding = strip_think_blocks(str(rep.get("answer_or_finding") or "")).strip()
+        if finding:
+            first = re.split(r"[.;\n]", finding)[0].strip()
+            if is_good_main_answer_span(first):
+                ordered.append((rank, first))
         for c in rep.get("claims") or []:
             cand = strip_think_blocks(str(c)).strip()
-            if cand and not looks_like_reasoning_leak(cand) and 2 <= len(cand) <= 120:
-                return cand
-    return ""
+            if is_good_main_answer_span(cand):
+                ordered.append((rank + 1, cand))
+        for ev in rep.get("evidence") or []:
+            if not isinstance(ev, dict):
+                continue
+            cand = strip_think_blocks(str(ev.get("quote_or_snippet") or "")).strip()
+            if is_good_main_answer_span(cand):
+                ordered.append((rank + 2, cand))
+    if not ordered:
+        return ""
+    ordered.sort(key=lambda x: (x[0], len(x[1])))
+    return ordered[0][1]
 
 
 def parse_main_action_native(text: str) -> MainActionNative:
@@ -610,8 +783,10 @@ def parse_main_action_native(text: str) -> MainActionNative:
             budget=budget,
         )
 
-    if act == "ANSWER" or ("answer" in obj and act != "SPAWN"):
-        answer = strip_think_blocks(str(obj.get("answer") or ""))
+    if act == "ANSWER" or (_main_answer_from_obj(obj) and act not in {"SPAWN", "SPAWN_SUBGOAL"}):
+        answer = _main_answer_from_obj(obj)
+        if not answer and act == "ANSWER":
+            answer = strip_think_blocks(str(obj.get("answer") or ""))
         return MainActionNative(
             act_type="ANSWER",
             answer=answer,
@@ -767,25 +942,53 @@ def summarize_report_entry_for_history(
     return out
 
 
+def _reports_json_chars(reports: list[dict[str, Any]]) -> int:
+    try:
+        return len(json.dumps(reports, ensure_ascii=False))
+    except (TypeError, ValueError):
+        return sum(len(str(r)) for r in reports)
+
+
 def partition_main_reports_for_observation(
     reports: list[dict[str, Any]],
     *,
     include_all_full: bool = False,
+    full_char_budget: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Split stored reports into model-visible full reports vs compressed history.
 
-    Normal planning turns: latest report full; older reports summarized only.
-    Force-answer turn: all reports full; history_summary empty (avoid duplication).
+    Threshold policy (aligned with Qwen3.5-9B Main SFT / GRPO windows):
+    - Keep as many trailing reports FULL as fit under ``full_char_budget``.
+    - Only older overflow goes to ``history_summary`` (no evidence quotes).
+    - Force-answer (``include_all_full=True``): prefer all full; if still over budget,
+      same oldest-first compression so 9B-scale contexts do not blow the train window.
     """
-    if include_all_full:
-        return list(reports), []
     if not reports:
         return [], []
+    budget = (
+        MAIN_OBS_FULL_REPORTS_MAX_CHARS
+        if full_char_budget is None
+        else max(0, int(full_char_budget))
+    )
+    # Try to keep everything full first.
+    if include_all_full or _reports_json_chars(reports) <= budget:
+        if _reports_json_chars(reports) <= budget:
+            return list(reports), []
+        # include_all_full but over budget → fall through to compress oldest.
+
+    # Keep latest reports full; compress a prefix until under budget (always keep ≥1 full).
+    n = len(reports)
+    keep_full_from = 0
+    for start in range(0, n):
+        visible = reports[start:]
+        if start == n - 1 or _reports_json_chars(visible) <= budget:
+            keep_full_from = start
+            break
     history = [
         summarize_report_entry_for_history(r, round_id=i)
-        for i, r in enumerate(reports[:-1])
+        for i, r in enumerate(reports[:keep_full_from])
     ]
-    return [reports[-1]], history
+    return list(reports[keep_full_from:]), history
 
 
 def main_observation_payload(
@@ -798,8 +1001,8 @@ def main_observation_payload(
 ) -> dict[str, Any]:
     """Model-visible Main observation (never includes gold/answer/evidence labels).
 
-    Planning turns: latest report full + older reports in ``history_summary``.
-    Force-answer (``include_all_full=True``): all reports full, empty history.
+    Reports stay full until ``MAIN_OBS_FULL_REPORTS_MAX_CHARS``; older overflow is
+    summarized into ``history_summary``. Force-answer still prefers all-full.
     """
     visible_reports, history_summary = partition_main_reports_for_observation(
         reports,
