@@ -18,11 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 DEFAULT_SESSION = (
-    ROOT
-    / "trajectories/native_ma/train_full_v14_dsh/sessions"
-    / "ea1df6b6-cc08-47bb-b9e3-f91712b626b9"
-    / "--home-jinxu-deep-wide-search-agentic-rl-trajectories-native_ma-train_full_v14_dsh-sessions-ea1df6b6-cc08-47bb-b9e3-f91712b626b9-ws-sub--"
-    / "sub-1deb2ab493d7/session.jsonl.zstd"
+    ROOT / "docs/assets/samples/v14_qid602_sub-1deb2ab493d7/session.jsonl.zstd"
 )
 
 

@@ -341,8 +341,11 @@ See architecture diagram below.
 
 ![Sub DSH trajectory: search → tool result → search → submit_report](assets/v14_sub_dsh_trajectory.png)
 
-Source session:
-`trajectories/native_ma/train_full_v14_dsh/sessions/ea1df6b6-cc08-47bb-b9e3-f91712b626b9/.../sub-1deb2ab493d7/session.jsonl.zstd`
+Source session (tracked sample, 50 KB):
+
+`docs/assets/samples/v14_qid602_sub-1deb2ab493d7/session.jsonl.zstd`
+
+Full episode path (gitignored): `trajectories/native_ma/train_full_v14_dsh/sessions/ea1df6b6-cc08-47bb-b9e3-f91712b626b9/.../sub-1deb2ab493d7/session.jsonl.zstd`
 
 ### Python SPAWN scheduler (Main ↔ Sub)
 
