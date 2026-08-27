@@ -295,6 +295,64 @@ Harness route is live end-to-end (`provider=minimax` via `llm-pi-ai`).
 Same seed: only `593` correct under Harness (direct also got `1035`).
 Quality gap is retrieval/span, not backend wiring; Harness is required for all episodes.
 
+## Stage D — full train split v14 (`train_full_v14_dsh`)
+
+Protocol: `PROMPT_SCHEMA_VERSION=native_ma.prompt.v14`, converter
+`native_ma.convert.v4`, DSH `session.jsonl.zstd` as the sole SFT source.
+
+Collection was **stopped early** at **343 / 664** episodes (user-requested stop;
+~158 later episodes hit MiniMax 429 rate limits and produced `n_search=0` harness
+errors — excluded from quality-filtered SFT below).
+
+### Distillation metrics (local artifacts, 2026-08-27)
+
+| Metric | All 343 episodes | Usable (`n_search>0`) |
+|--------|------------------|------------------------|
+| Episodes | **343** | **185** (53.9%) |
+| `final_em` | **53 / 343 (15.5%)** | **53 / 185 (28.6%)** |
+| Avg `n_search` | 4.97 | 9.22 |
+| Sub sessions w/ accepted `submit_report` | — | **443 / 450 (98.4%)** |
+| Episodes w/ ≥1 accepted report | — | **183 / 185 (98.9%)** |
+
+Failure mix (all 343): `sub_no_report` 176, `wrong_answer` 113, success 53,
+`main_no_answer` 1. The 158 `n_search=0` episodes are rate-limit noise, not
+model refusal to search.
+
+### Filtered DSH SFT exports (`filtered_sft/`, `min_n_search=1`, `require_submit_report`)
+
+| Export | Raw samples | Expanded rows (`expand_assistant_turns`) |
+|--------|-------------|------------------------------------------|
+| **Sub** (`derived_sft_sub.jsonl`) | 445 | **3708** |
+| **Main** (`derived_sft_main.jsonl`) | 631 | **968** |
+| **All** (`derived_sft_all.jsonl`) | 1076 | — |
+| EM Sub (`derived_sft_em_sub.jsonl`) | 101 | 750 |
+| EM Main (`derived_sft_em_main.jsonl`) | 154 | 203 |
+
+SFT configs: `configs/bc_sub_native_ma_v14.yaml` (Sub, 3708 rows),
+`configs/bc_main_native_ma_v14.yaml` (Main, 968 rows).
+
+Re-export: `python scripts/native_ma/export_filtered_sft.py`.
+Regenerate doc figures: `python scripts/native_ma/render_v14_doc_assets.py`.
+
+### Real Sub DSH trajectory (qid=602, EM=1)
+
+Main/Sub are **not** nested in the DSH UI; Python owns SPAWN scheduling.
+See architecture diagram below.
+
+![Sub DSH trajectory: search → tool result → search → submit_report](assets/v14_sub_dsh_trajectory.png)
+
+Source session:
+`trajectories/native_ma/train_full_v14_dsh/sessions/ea1df6b6-cc08-47bb-b9e3-f91712b626b9/.../sub-1deb2ab493d7/session.jsonl.zstd`
+
+### Python SPAWN scheduler (Main ↔ Sub)
+
+![Python-owned Main/Sub scheduling across sibling DSH sessions](assets/v14_python_spawn_scheduler.png)
+
+- **Main**: persistent planner cordis, no search tools; emits `SPAWN` / `ANSWER` JSON.
+- **Sub**: fresh Harness session per SPAWN; Cordis plugin `bm25_search/index.js` →
+  `bm25_http_server.py` → `BM25Bridge`.
+- **SPAWN** is parsed in `native_ma/runner.py`, not DSH `tool-subagent`.
+
 ## Known issues
 
 1. Harness MiniMax route works via `llm-pi-ai` (`smoke_harness_minimax` OK).
