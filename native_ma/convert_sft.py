@@ -1,11 +1,8 @@
-"""Deterministic converter: raw / dsh sessions → derived SFT JSONL.
+"""Deterministic converter: dsh sessions → derived SFT JSONL.
 
-Primary path (v3): parse DeepSeek Harness ``session.jsonl.zstd`` into
-``sub_dsh_sft`` / ``main_dsh_sft`` with native content blocks (text + tool-call).
-
-Legacy fallback: ``raw.jsonl`` Main decisions + old Sub prompt-loop events
-(marked ``path=legacy``). Does **not** emit BC ``<tool_call>`` XML as the
-Harness Sub primary format.
+Parses DeepSeek Harness ``session.jsonl.zstd`` into ``sub_dsh_sft`` /
+``main_dsh_sft`` with native content blocks (text + tool-call).
+Episodes without zstd sessions are skipped.
 """
 
 from __future__ import annotations
@@ -21,10 +18,7 @@ from native_ma.dsh_session_parse import (
     iter_episode_traces,
     tools_snapshot,
 )
-from native_ma.protocol import (
-    MAIN_SYSTEM_PROMPT,
-    SUB_SYSTEM_PROMPT,
-)
+from native_ma.protocol import MAIN_SYSTEM_PROMPT
 
 
 def _sample(
@@ -47,15 +41,6 @@ def _sample(
     if extra:
         row.update(extra)
     return row
-
-
-def _load_events(raw_path: Path) -> list[dict[str, Any]]:
-    events: list[dict[str, Any]] = []
-    with raw_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            if line.strip():
-                events.append(json.loads(line))
-    return events
 
 
 def _build_dsh_messages(
@@ -130,13 +115,11 @@ def _convert_from_dsh_sessions(
                 )
             )
         elif tr.role_hint == "main" or tr.session_id.startswith("main-"):
-            # Main: keep turns that end with assistant text (SPAWN/ANSWER JSON).
             messages = _build_dsh_messages(
                 system=tr.system,
                 session_messages=tr.messages,
                 fallback_system=MAIN_SYSTEM_PROMPT,
             )
-            # Must have at least one assistant text target
             has_asst = any(m.get("role") == "assistant" for m in messages)
             if not has_asst:
                 continue
@@ -158,144 +141,6 @@ def _convert_from_dsh_sessions(
     return samples
 
 
-def _convert_main_legacy(
-    events: list[dict[str, Any]], episode_id: str
-) -> list[dict[str, Any]]:
-    samples: list[dict[str, Any]] = []
-    pending_main_obs = None
-    pending_main_eid = None
-    for e in events:
-        et = e.get("event_type")
-        payload = e.get("payload") or {}
-        eid = e.get("event_id")
-        if et == "main_input":
-            pending_main_obs = payload.get("observation")
-            pending_main_eid = eid
-        elif et == "main_decision" and pending_main_obs is not None:
-            user = (
-                "Current planner observation (JSON):\n"
-                + json.dumps(pending_main_obs, ensure_ascii=False, indent=2)
-                + "\n\nOutput one JSON object only."
-            )
-            samples.append(
-                _sample(
-                    kind="main_sft",
-                    messages=[
-                        {"role": "system", "content": MAIN_SYSTEM_PROMPT},
-                        {"role": "user", "content": user},
-                        {
-                            "role": "assistant",
-                            "content": json.dumps(payload, ensure_ascii=False),
-                        },
-                    ],
-                    source_episode_id=episode_id,
-                    source_event_id=str(eid),
-                    extra={
-                        "paired_input_event_id": pending_main_eid,
-                        "path": "legacy",
-                        "tag": "legacy_main",
-                    },
-                )
-            )
-            pending_main_obs = None
-            pending_main_eid = None
-    return samples
-
-
-def _convert_sub_legacy(
-    events: list[dict[str, Any]], episode_id: str
-) -> list[dict[str, Any]]:
-    """Old prompt-loop Sub (no Harness tools). Marked legacy."""
-    samples: list[dict[str, Any]] = []
-    for idx, e in enumerate(events):
-        et = e.get("event_type")
-        payload = e.get("payload") or {}
-        eid = e.get("event_id")
-        if et == "sub_search_decision":
-            prev_obs = None
-            prev_eid = None
-            for pe in reversed(events[:idx]):
-                if pe.get("event_type") == "sub_input" and pe.get("session_id") == e.get(
-                    "session_id"
-                ):
-                    prev_obs = (pe.get("payload") or {}).get("observation")
-                    prev_eid = pe.get("event_id")
-                    break
-            user = (
-                "Sub observation (JSON):\n"
-                + json.dumps(prev_obs or {}, ensure_ascii=False, indent=2)
-                + "\n\nEmit SEARCH decision JSON."
-            )
-            samples.append(
-                _sample(
-                    kind="sub_query_sft",
-                    messages=[
-                        {"role": "system", "content": SUB_SYSTEM_PROMPT},
-                        {"role": "user", "content": user},
-                        {
-                            "role": "assistant",
-                            "content": json.dumps(payload, ensure_ascii=False),
-                        },
-                    ],
-                    source_episode_id=episode_id,
-                    source_event_id=str(eid),
-                    extra={
-                        "paired_input_event_id": prev_eid,
-                        "path": "legacy",
-                        "tag": "legacy_sub",
-                    },
-                )
-            )
-        if et == "sub_report" and payload.get("via") != "submit_report_tool":
-            prev_obs = None
-            prev_eid = None
-            for pe in reversed(events[:idx]):
-                if pe.get("event_type") == "sub_input" and pe.get("session_id") == e.get(
-                    "session_id"
-                ):
-                    prev_obs = (pe.get("payload") or {}).get("observation")
-                    prev_eid = pe.get("event_id")
-                    break
-            user = (
-                "Sub observation (JSON):\n"
-                + json.dumps(prev_obs or {}, ensure_ascii=False, indent=2)
-                + "\n\nEmit final REPORT JSON."
-            )
-            samples.append(
-                _sample(
-                    kind="sub_report_sft",
-                    messages=[
-                        {"role": "system", "content": SUB_SYSTEM_PROMPT},
-                        {"role": "user", "content": user},
-                        {
-                            "role": "assistant",
-                            "content": json.dumps(
-                                {
-                                    k: v
-                                    for k, v in payload.items()
-                                    if k
-                                    not in {
-                                        "via",
-                                        "report_grounded",
-                                        "report_has_substantive_conclusion",
-                                    }
-                                },
-                                ensure_ascii=False,
-                            ),
-                        },
-                    ],
-                    source_episode_id=episode_id,
-                    source_event_id=str(eid),
-                    extra={
-                        "paired_input_event_id": prev_eid,
-                        "path": "legacy",
-                        "tag": "legacy_sub",
-                    },
-                )
-            )
-    return samples
-
-
 def convert_raw_file(
     raw_path: str | Path,
     *,
@@ -303,28 +148,13 @@ def convert_raw_file(
     require_submit_report: bool = True,
 ) -> list[dict[str, Any]]:
     raw_path = Path(raw_path)
-    events = _load_events(raw_path)
-    if not events:
-        return []
-    episode_id = str(events[0].get("episode_id") or raw_path.name.replace(".raw.jsonl", ""))
+    episode_id = raw_path.name.replace(".raw.jsonl", "")
     parent = Path(traj_dir) if traj_dir is not None else raw_path.parent
-
-    dsh_samples = _convert_from_dsh_sessions(
+    return _convert_from_dsh_sessions(
         parent,
         episode_id,
         require_submit_report=require_submit_report,
     )
-    if dsh_samples:
-        # If dsh Main missing, still add legacy main from raw for planner SFT.
-        has_main = any(s["kind"] == "main_dsh_sft" for s in dsh_samples)
-        if not has_main:
-            dsh_samples.extend(_convert_main_legacy(events, episode_id))
-        return dsh_samples
-
-    # No zstd sessions → full legacy fallback
-    samples = _convert_main_legacy(events, episode_id)
-    samples.extend(_convert_sub_legacy(events, episode_id))
-    return samples
 
 
 def _summary_for_episode(traj_dir: Path, episode_id: str) -> dict[str, Any] | None:
@@ -339,14 +169,6 @@ def _summary_for_episode(traj_dir: Path, episode_id: str) -> dict[str, Any] | No
         if episode_id and episode_id in raw:
             return s
     return None
-
-
-def _summary_em(traj_dir: Path, episode_id: str) -> float | None:
-    summary = _summary_for_episode(traj_dir, episode_id)
-    if summary is None:
-        return None
-    m = summary.get("metrics") or {}
-    return float(m.get("final_em") or 0.0)
 
 
 def convert_dir(
@@ -431,7 +253,6 @@ def convert_dir(
     }
 
 
-# Re-export for tests / callers.
 __all__ = [
     "convert_dir",
     "convert_raw_file",

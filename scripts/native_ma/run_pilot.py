@@ -65,11 +65,6 @@ def main() -> int:
     ap.add_argument("--index", default=str(ROOT / "indexes/bm25"))
     ap.add_argument("--out", default=str(ROOT / "trajectories/native_ma"))
     ap.add_argument(
-        "--no-harness",
-        action="store_true",
-        help="(Debug only) Force MiniMax-direct sessions instead of Harness",
-    )
-    ap.add_argument(
         "--allow-direct-fallback",
         action="store_true",
         help="If Harness errors/empty, fall back to MiniMax-direct (default: off)",
@@ -89,7 +84,6 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    prefer_harness = not bool(args.no_harness)
     allow_direct_fallback = bool(args.allow_direct_fallback)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -104,9 +98,9 @@ def main() -> int:
     print(
         "HARNESS",
         {
-            "prefer_harness": prefer_harness,
+            "prefer_harness": True,
             "allow_direct_fallback": allow_direct_fallback,
-            "harness_mode": "spawn_b" if prefer_harness else "direct",
+            "harness_mode": "spawn_b",
             "verbose": not bool(args.quiet),
             "skip_existing": bool(args.skip_existing),
             "n_skipped": skipped,
@@ -142,7 +136,7 @@ def main() -> int:
         session_root=str(Path(args.out) / "sessions"),
         max_main_rounds=args.max_main_rounds,
         sub_max_searches=args.sub_max_searches,
-        prefer_harness=prefer_harness,
+        prefer_harness=True,
         allow_direct_fallback=allow_direct_fallback,
         model=args.model,
         verbose=not bool(args.quiet),

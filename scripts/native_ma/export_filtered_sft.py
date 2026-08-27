@@ -63,7 +63,6 @@ def main() -> int:
             "require_submit_report": True,
             "excludes": [
                 "n_search=0 (MiniMax 429 / harness error)",
-                "legacy path samples (non-dsh_session)",
             ],
         },
         "exports": {},

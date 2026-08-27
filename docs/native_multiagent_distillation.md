@@ -104,13 +104,9 @@ python scripts/native_ma/smoke_bm25_bridge.py
 python scripts/native_ma/smoke_harness_minimax.py
 python scripts/native_ma/smoke_episode.py
 
-# 3-episode smoke (Harness + MiniMax via llm-pi-ai; default)
+# 3-episode smoke (Harness + MiniMax via llm-pi-ai)
 python scripts/native_ma/run_pilot.py --n 3 --seed 42 \
   --out trajectories/native_ma/smoke
-
-# MiniMax-direct only (no Harness runtime)
-python scripts/native_ma/run_pilot.py --n 3 --seed 42 \
-  --out trajectories/native_ma/smoke_direct --no-harness
 
 # ≤20 pilot (train split only)
 python scripts/native_ma/run_pilot.py --n 20 --seed 42 \
@@ -148,7 +144,7 @@ Command:
 ```bash
 python scripts/native_ma/run_pilot.py --n 20 --seed 42 \
   --out trajectories/native_ma/pilot --max-main-rounds 2 \
-  --sub-max-searches 3 --no-harness
+  --sub-max-searches 3
 ```
 
 | Metric | Value |
@@ -187,7 +183,7 @@ Sub `result_assessment` prompts, end-of-episode `classify_episode_outcome`.
 ```bash
 python scripts/native_ma/run_pilot.py --n 10 --seed 123 \
   --out trajectories/native_ma/pilot_v2 --max-main-rounds 2 \
-  --sub-max-searches 3 --no-harness
+  --sub-max-searches 3
 ```
 
 | Metric | pilot (n=20, corrected) | pilot_v2 (n=10) |
@@ -257,7 +253,7 @@ not schema compliance alone.
 
 ```bash
 python scripts/native_ma/run_pilot.py --n 10 --seed 123 \
-  --out trajectories/native_ma/pilot_v4 --no-harness
+  --out trajectories/native_ma/pilot_v4
 ```
 
 ### Stage C′′′ (n=10, seed=123, prompt v3 + hop fix) vs pilot_v3
@@ -297,8 +293,7 @@ python scripts/native_ma/run_pilot.py --n 10 --seed 123 \
 
 Harness route is live end-to-end (`provider=minimax` via `llm-pi-ai`).
 Same seed: only `593` correct under Harness (direct also got `1035`).
-Quality gap is retrieval/span, not backend wiring; Harness is the default,
-keep `--no-harness` for cheaper ablation.
+Quality gap is retrieval/span, not backend wiring; Harness is required for all episodes.
 
 ## Known issues
 
